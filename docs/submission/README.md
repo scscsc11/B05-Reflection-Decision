@@ -15,7 +15,7 @@
 - `check_code`：0 个问题
 - v1.1 保留回滚：`submission_final_v11/知行智策队_代码_v1.1.zip`，SHA-256 `13207ced...`
 
-**技术方案：v1.2 最终版已生成**
+**技术方案：v1.3 最终版已生成**
 
 - `tmp/integration_processor_20261202_1027/submission_final_v13_docs/知行智策队_方案.zip`
 - SHA-256：`4415202f170b5c9513eb7c6854209688e518d017f4b53a4a0be28ca07cfd4687`

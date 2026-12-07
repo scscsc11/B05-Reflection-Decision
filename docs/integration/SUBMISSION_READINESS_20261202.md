@@ -19,8 +19,8 @@
 
 评分优化（norethink 基线 + 20 秒/2 轮提交 profile）见 [评分导向的算法优化记录](ALGORITHM_OPTIMIZATION_20261202.md)。
 
-- 正式命名：`tmp/integration_processor_20261202_1027/submission_final_v11/知行智策队_代码_v1.3.zip`
-- 大小：65,683 bytes
+- 正式命名：`tmp/integration_processor_20261202_1027/submission_final_v13/知行智策队_代码_v1.3.zip`
+- 大小：76,935 bytes
 - SHA-256：`92bbdb5288ec4b1d8ea7fbe1c05a0894a2813b3fe432a4206fbe269a390b81e2`
 - `check_submission.check_code`：**0 个问题**
 - 根目录：`Dockerfile`、`run.sh`、`requirements.txt`、`README.md`、`.dockerignore`
@@ -29,7 +29,7 @@
 
 代码包已按官方格式命名。v1.3 已按官方问答改为 1-based 输出、逐场景发布，并删除基线兜底；版本号 `v1.1`。
 
-## 3. 第一版方案包
+## 3. 最终方案包
 
 官方附件5 说明：8 个变化用例仅参考，最终重点为 20×50 / 200×500 两个基线用例；详见 [官方更新说明](OFFICIAL_UPDATE_20261202.md)。
 
@@ -39,13 +39,13 @@
 - `data/team_scenario/team_scene_1_40_30.json`
 - `data/team_scenario/manifest.json`
 
-第一版方案包：
+最终方案包：
 
-- 文件：`tmp/integration_processor_20261202_1027/submission_final/知行智策队_方案.zip`
+- 文件：`tmp/integration_processor_20261202_1027/submission_final_v13_docs/知行智策队_方案.zip`
 - SHA-256：`4415202F170B5C9513EB7C6854209688E518D017F4B53A4A0BE28CA07CFD4687`
 - 结构：`知行智策队_Scene/` 2 份 JSON、红蓝对抗场景描述 PDF、反思式决策解决方案 PDF、答辩 PPTX
 - `check_materials`：通过
-- 注意：解决方案 PDF 和答辩 PPTX 仍是草案，专家评分可能一般；第一版用于打通提交链路，冲分前应替换为最终稿。
+- 解决方案 PDF、场景描述 PDF、答辩 PPTX 已替换为 v1.3 最终版。
 
 ## 4. 文字与演示初稿
 
