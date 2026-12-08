@@ -57,6 +57,24 @@ class RejectRedirects(HTTPRedirectHandler):
         return None
 
 
+_OPENER = None  # ★ v42: 进程级缓存 opener — ssl 上下文 + CA 证书链只加载一次
+
+
+def _get_opener():
+    """★ v42 性能: build_opener 每请求重建会重复加载系统 CA 证书 (30-50ms CPU 且持 GIL,
+    拖慢等待 LLM 的主线程 numpy 循环)。缓存 opener + 预建 ssl 上下文, 一次构建全场复用。"""
+    global _OPENER
+    if _OPENER is None:
+        try:
+            import ssl as _ssl
+            from urllib.request import HTTPSHandler
+            _ctx = _ssl.create_default_context()
+            _OPENER = build_opener(RejectRedirects(), HTTPSHandler(context=_ctx))
+        except Exception:
+            _OPENER = build_opener(RejectRedirects())
+    return _OPENER
+
+
 def parse_json(payload):
     return json.loads(payload, parse_constant=reject_json_constant, object_pairs_hook=unique_object)
 
@@ -154,7 +172,7 @@ class ModelClient:
 
     def complete(
         self, stage: str, instructions: str, data: dict, schema: dict,
-        *, budget: float | None = None,
+        *, budget: float | None = None, max_tokens_override: int | None = None,
     ) -> dict:
         """Send one request and decode the assistant's JSON object."""
         global LAST_FINISH_REASON, LAST_RAW_CONTENT
@@ -162,6 +180,10 @@ class ModelClient:
             max_tokens = int(os.environ.get("LLM_MAX_OUTPUT_TOKENS", str(DEFAULT_MAX_OUTPUT_TOKENS)))
         except ValueError:
             raise ModelError("LLM_MAX_OUTPUT_TOKENS must be a positive integer.") from None
+        if max_tokens_override is not None:
+            # v51 batch 模式: 一次输出全部 scene 的 gating (~1800 tokens, reasoning 精简 20 字符),
+            # 默认 512 会截断 (纪律1)
+            max_tokens = int(max_tokens_override)
         if max_tokens <= 0:
             raise ModelError("LLM_MAX_OUTPUT_TOKENS must be a positive integer.")
         payload = {
@@ -195,7 +217,7 @@ class ModelClient:
         deadline = monotonic() + timeout
         raw = bytearray()
         try:
-            with build_opener(RejectRedirects()).open(request, timeout=timeout) as response:
+            with _get_opener().open(request, timeout=timeout) as response:
                 while True:
                     chunk = response.read1(16_384)
                     if monotonic() >= deadline:
