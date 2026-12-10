@@ -33,14 +33,20 @@ from scipy.optimize import linear_sum_assignment
 
 # Graceful fallback if processor_runtime is not yet merged / importable.
 try:
-    from processor_runtime import RunContext  # noqa: F401
+    if __package__:
+        from .processor_runtime import RunContext  # noqa: F401
+    else:
+        from processor_runtime import RunContext  # noqa: F401
     _RUNTIME_AVAILABLE = True
 except Exception:
     _RUNTIME_AVAILABLE = False
 
 # LLM gateway client (lives on main: dev/src/llm_client.py, needs scene_io.py).
 try:
-    from llm_client import ModelClient
+    if __package__:
+        from .llm_client import ModelClient
+    else:
+        from llm_client import ModelClient
     _LLM_CLIENT_AVAILABLE = True
 except Exception:
     _LLM_CLIENT_AVAILABLE = False
@@ -367,14 +373,63 @@ def _hungarian_plus(P, v):
     return result
 
 
-def _baseline_assignment(P, v, seconds=None):
-    """Fast deterministic baseline: Hungarian + multi-order greedy + short tabu.
+_LAST_P1_CACHE: dict[str, object] = {}
 
-    The pure Hungarian assignment optimizes a linear surrogate and ignores the
-    diminishing returns of multiple attackers on one target.  A few greedy
-    marginal-gain starts plus a short tabu polish recover most of that gap
-    while remaining fast enough for the no-reflection mode.
-    """
+
+def _marginal_greedy(P, v, max_passes=20, init=None):
+    """Fast vectorized 1-opt coordinate descent on exact WTA marginal gains."""
+    rows, cols = P.shape
+    if init is None:
+        cur = list(np.argmax(v[np.newaxis, :] * P, axis=1))
+    else:
+        cur = [int(x) for x in init]
+
+    obj = _IncrementalObjective(P, v, cur)
+    rows_idx = np.arange(rows)
+    vP = P * v[np.newaxis, :]
+    _pc = np.minimum(P, 1.0 - _EPS)
+    vPr = v[np.newaxis, :] * _pc / (1.0 - _pc)
+
+    for _ in range(max_passes):
+        survival = obj.survival
+        j_old_arr = np.asarray(cur, dtype=np.int64)
+        _add = vP * survival[np.newaxis, :]
+        _rc = vPr[rows_idx, j_old_arr] * survival[j_old_arr]
+        delta_all = _add - _rc[:, np.newaxis]
+        delta_all[rows_idx, j_old_arr] = -np.inf
+
+        n_moves = 0
+        for i in range(rows):
+            jc = int(np.argmax(delta_all[i]))
+            if float(delta_all[i, jc]) > 1e-9:
+                j_out = cur[i]
+                j_in = jc
+                obj.apply(i, j_out, j_in)
+                cur[i] = j_in
+                j_old_arr[i] = j_in
+
+                surv_new = obj.survival
+                _add[:, j_out] = vP[:, j_out] * surv_new[j_out]
+                _add[:, j_in] = vP[:, j_in] * surv_new[j_in]
+
+                aff_idx = np.where((j_old_arr == j_out) | (j_old_arr == j_in))[0]
+                if len(aff_idx) > 0:
+                    j_aff = j_old_arr[aff_idx]
+                    rc_new = vPr[aff_idx, j_aff] * surv_new[j_aff]
+                    delta_all[aff_idx, :] += (_rc[aff_idx] - rc_new)[:, np.newaxis]
+                    _rc[aff_idx] = rc_new
+
+                delta_all[:, j_out] = _add[:, j_out] - _rc
+                delta_all[:, j_in] = _add[:, j_in] - _rc
+                delta_all[rows_idx, j_old_arr] = -np.inf
+                n_moves += 1
+        if n_moves == 0:
+            break
+    return cur
+
+
+def _baseline_assignment(P, v, seconds=None):
+    """Fast deterministic P1 baseline: Hungarian + multi-order greedy + marginal-gain coordinate descent."""
     rows, cols = P.shape
     candidates = [_hungarian_plus(P, v)]
     orders = [
@@ -392,15 +447,16 @@ def _baseline_assignment(P, v, seconds=None):
             result[i] = j
             survival[j] *= 1.0 - P[i, j]
         candidates.append(result)
-    best = max(candidates, key=lambda result: _destroyed_value(result, P, v))
+    best = max(candidates, key=lambda res: _destroyed_value(res, P, v))
+    best, _ = _fast_k_opt_polish(best, P, v, max_rounds=2, do_3opt=False)
     if seconds is None:
         try:
-            seconds = float(os.environ.get("PROCESSOR_NORETHINK_SEARCH_SECONDS", "0.5"))
+            seconds = float(os.environ.get("PROCESSOR_NORETHINK_SEARCH_SECONDS", "0.0"))
         except ValueError:
-            seconds = 0.5
+            seconds = 0.0
     seconds = max(0.0, min(2.0, seconds))
     if seconds > 0:
-        best, _, _ = _tabu_search(best, P, v, time.perf_counter() + seconds)
+        best, _, _ = _tabu_search(best, P, v, time.perf_counter() + seconds, early_stop_s=min(0.05, seconds))
     return best
 
 
@@ -625,28 +681,104 @@ class _IncrementalObjective:
 # ──────────────────────────────────────────────────────────────────────
 
 def _best_pair_swap(cur, obj, P, v, rows_idx):
-    """Best pair swap: i1: cur[i1]->cur[i2] while i2: cur[i2]->cur[i1]."""
+    """Best pair swap: i1: cur[i1]->cur[i2] while i2: cur[i2]->cur[i1] (single-matrix A + A.T)."""
     rows = len(cur)
-    J = np.asarray(cur)                            # targets per unit
-    vs = v[J] * obj.survival[J]                    # per-unit target value*survival
-
-    # A[i1, i2] = delta at target cur[i2] (i2 leaves, i1 joins)
-    T1 = P[:, J]                                   # T1[i1, i2] = P[i1, cur[i2]]
-    own2 = P[rows_idx, J]                          # P[i2, cur[i2]], broadcast over i1
-    A = vs[np.newaxis, :] * (1.0 - (1.0 - T1) / (1.0 - own2)[np.newaxis, :])
-
-    # B[i1, i2] = delta at target cur[i1] (i1 leaves, i2 joins)
-    T3 = P[:, J].T                                 # T3[i1, i2] = P[i2, cur[i1]]
-    own1 = P[rows_idx, J]                          # P[i1, cur[i1]], broadcast over i2
-    B = vs[:, np.newaxis] * (1.0 - (1.0 - T3) / (1.0 - own1)[:, np.newaxis])
-
-    delta = A + B
-    delta[rows_idx, rows_idx] = -np.inf            # i1 == i2 forbidden
-    delta[J[:, np.newaxis] == J[np.newaxis, :]] = -np.inf  # same-target no-op
+    J = np.asarray(cur, dtype=np.int64)
+    vs = v[J] * obj.survival[J]
+    own = np.minimum(P[rows_idx, J], 1.0 - _EPS)
+    T = P[:, J]
+    A = vs[np.newaxis, :] * ((T - own[np.newaxis, :]) / (1.0 - own)[np.newaxis, :])
+    delta = A + A.T
+    delta[rows_idx, rows_idx] = -np.inf
+    delta[J[:, np.newaxis] == J[np.newaxis, :]] = -np.inf
 
     flat = int(np.argmax(delta))
     i1, i2 = divmod(flat, rows)
     return i1, i2, float(delta[i1, i2])
+
+
+def _fast_k_opt_polish(cur, P, v, deadline=None, max_rounds=10, do_3opt=True):
+    """Exact convergence-point polish: 1-opt sweep + target-disjoint batch 2-opt + candidate 3-opt cycle."""
+    rows, cols = P.shape
+    cur = _marginal_greedy(P, v, max_passes=10, init=cur)
+    if rows < 4:
+        return cur, _destroyed_value(cur, P, v)
+
+    rows_idx = np.arange(rows)
+    obj = _IncrementalObjective(P, v, cur)
+
+    for _ in range(max_rounds):
+        if deadline is not None and time.perf_counter() >= deadline:
+            break
+        J = np.asarray(cur, dtype=np.int64)
+        vs = v[J] * obj.survival[J]
+        own = np.minimum(P[rows_idx, J], 1.0 - _EPS)
+        T = P[:, J]
+        A = vs[np.newaxis, :] * ((T - own[np.newaxis, :]) / (1.0 - own)[np.newaxis, :])
+
+        delta2 = A + A.T
+        # Restrict to strict upper triangle with distinct targets
+        tri_mask = (rows_idx[:, np.newaxis] >= rows_idx[np.newaxis, :]) | (J[:, np.newaxis] == J[np.newaxis, :])
+        delta2[tri_mask] = -np.inf
+
+        max_g2 = float(np.max(delta2))
+        if max_g2 > 1e-9:
+            pos_i1, pos_i2 = np.where(delta2 > 1e-9)
+            gains = delta2[pos_i1, pos_i2]
+            order = np.argsort(-gains)
+            used_rows = set()
+            used_targets = set()
+            swapped = 0
+            for idx in order[:64]:
+                i1 = int(pos_i1[idx])
+                i2 = int(pos_i2[idx])
+                j1 = int(J[i1])
+                j2 = int(J[i2])
+                if j1 == j2 or i1 in used_rows or i2 in used_rows or j1 in used_targets or j2 in used_targets:
+                    continue
+                cur[i1], cur[i2] = j2, j1
+                used_rows.add(i1)
+                used_rows.add(i2)
+                used_targets.add(j1)
+                used_targets.add(j2)
+                swapped += 1
+            if swapped > 0:
+                cur = _marginal_greedy(P, v, max_passes=4, init=cur)
+                obj.rebuild(cur)
+                continue
+
+        if not do_3opt or rows < 6 or (deadline is not None and time.perf_counter() >= deadline):
+            break
+
+        # Candidate 3-opt cycle: i1 -> J[i2], i2 -> J[i3], i3 -> J[i1]
+        A_clean = A.copy()
+        A_clean[J[:, np.newaxis] == J[np.newaxis, :]] = -np.inf
+        best_out = np.max(A_clean, axis=1)
+        k_sub = min(rows, 52)
+        sub = np.argsort(-best_out)[:k_sub]
+        J_sub = J[sub]
+        A_sub = A_clean[np.ix_(sub, sub)]
+
+        # C[a, b, c] = A_sub[a, b] + A_sub[b, c] + A_sub[c, a]
+        C = A_sub[:, :, np.newaxis] + A_sub[np.newaxis, :, :] + A_sub.T[:, np.newaxis, :]
+        same_ac = (J_sub[:, np.newaxis] == J_sub[np.newaxis, :])[:, np.newaxis, :]
+        C = np.where(same_ac, -np.inf, C)
+        flat3 = int(np.argmax(C))
+        g3 = float(C.ravel()[flat3])
+        if g3 > 1e-9:
+            a, rem = divmod(flat3, k_sub * k_sub)
+            b, c = divmod(rem, k_sub)
+            i1, i2, i3 = int(sub[a]), int(sub[b]), int(sub[c])
+            j1, j2, j3 = cur[i1], cur[i2], cur[i3]
+            if len({j1, j2, j3}) == 3 and len({i1, i2, i3}) == 3:
+                cur[i1], cur[i2], cur[i3] = j2, j3, j1
+                cur = _marginal_greedy(P, v, max_passes=4, init=cur)
+                obj.rebuild(cur)
+                continue
+        break
+
+    obj.rebuild(cur)
+    return cur, obj.destroyed()
 
 
 def _best_pair_swap_sub(cur, obj, P, v, sub_idx):
@@ -1047,7 +1179,7 @@ def _gray_permutation(n, phase=0, reverse=False):
 
 def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=500000,
                  focus_rows=None, focus_cols=None, focus_rate=0.8,
-                 theta=None, gating=None, mobius_action=None):
+                 theta=None, gating=None, mobius_action=None, early_stop_s=None):
     """
     Best-admissible-move tabu search. Returns (best_result, best_score).
 
@@ -1079,7 +1211,10 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
     # ★ v21 early stop for time-score (Q2: time bonus)
     # If best score stays flat for >1.0s, tabu is stuck in basin center → return early.
     best_stable_since = time.perf_counter()
-    EARLY_STOP_STABLE_S = float(os.environ.get("PROCESSOR_EARLY_STOP_STABLE_S", "1.0"))
+    if early_stop_s is not None:
+        EARLY_STOP_STABLE_S = float(early_stop_s)
+    else:
+        EARLY_STOP_STABLE_S = float(os.environ.get("PROCESSOR_EARLY_STOP_STABLE_S", "1.0"))
 
     tabu_until = np.zeros((rows, cols), dtype=np.int64)
     j_old_arr = np.asarray(cur, dtype=np.int64)
@@ -1166,6 +1301,13 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
             total += n_moves
         return total
 
+    _cached_bias = None
+    _cached_active = None
+    try:
+        pair_every = int(os.environ.get("PROCESSOR_PAIR_SWAP_EVERY", "0"))
+    except ValueError:
+        pair_every = 0
+
     while it < max_iter and time.perf_counter() < deadline:
         it += 1
         use_focus = (focus_rows is not None and focus_cols is not None
@@ -1201,41 +1343,25 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
         #      如果 LLM 引导解得分 < 原生解 - 0.005*best → 回滚到原生 tabu 解
         ACTIVE = None
         if gating is not None and hasattr(gating, 'isomorphic_bias'):
-            llm_bias = gating.isomorphic_bias(P, v, obj.survival, j_old_arr,
-                                                tabu_until, it, tenure)
             pressure = getattr(gating, 'pressure_level', 0.0)
-            # λ ∈ [0, 0.3] 足够改变 argmax（但上限 0.3 防止裸 logits 覆盖）
-            lambda_llm = max(0.0, min(0.3, 0.15 * (1.0 + pressure)))
-            # ★ 完全去掉 aligned_bias —— LLM 能自由覆盖自然方向
-            delta = delta + lambda_llm * llm_bias
+            if _cached_bias is None or (it % 16 == 0):
+                _cached_bias = gating.isomorphic_bias(P, v, obj.survival, j_old_arr,
+                                                      tabu_until, it, tenure)
+                if pressure > 0.5:
+                    reachable_mask = P > _EPS
+                    reachable_count = int(reachable_mask.sum())
+                    k = max(int(reachable_count * 0.35), 1)
+                    flat = np.where(reachable_mask.ravel())[0]
+                    scores = _cached_bias.ravel()[flat]
+                    top_idx = flat[np.argpartition(scores, -k)[-k:]]
+                    _cached_active = np.zeros((rows, cols), dtype=bool)
+                    _cached_active.ravel()[top_idx] = True
+                else:
+                    _cached_active = None
+            lambda_llm = max(0.0, min(0.25, 0.12 * (1.0 + pressure)))
+            delta = delta + lambda_llm * _cached_bias
             delta[rows_idx, j_old_arr] = -np.inf
-
-            # 安全闸门：每 10 步对比原生解 vs LLM 解
-            if (it % 10 == 0 and it > 0 and
-                pressure > 0.2 and cur_score > 1e-9):
-                # 算一下原生 argmax（不加 LLM bias）
-                natural_delta = add + remove[:, np.newaxis]
-                natural_delta[rows_idx, j_old_arr] = -np.inf
-                natural_delta[tabu_until > it] = -np.inf
-                if np.any(natural_delta > -np.inf):
-                    natural_gain = float(natural_delta.max())
-                    # 对比：LLM argmax gain vs natural argmax gain
-                    # 如果 LLM 引导的 gain 比 natural 低超过 10% → LLM 干扰了
-                    if gain < natural_gain * 0.9:
-                        # 回滚：这次移动还是按 natural 来
-                        flat_n = int(np.argmax(natural_delta))
-                        i_move, j_new = divmod(flat_n, cols)
-
-            # ACTIVE top-k 剪枝（pressure 高时辅助）
-            if pressure > 0.5:
-                reachable_mask = P > _EPS
-                reachable_count = int(reachable_mask.sum())
-                k = max(int(reachable_count * 0.35), 1)
-                flat = np.where(reachable_mask.ravel())[0]
-                scores = llm_bias.ravel()[flat]
-                top_idx = flat[np.argpartition(scores, -k)[-k:]]
-                ACTIVE = np.zeros((rows, cols), dtype=bool)
-                ACTIVE.ravel()[top_idx] = True
+            ACTIVE = _cached_active
 
         if use_focus:
             sub = delta[np.ix_(fr, fc)]
@@ -1262,14 +1388,11 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
             # 占 tabu 总时间的 69%! 增益可忽略 (pair swap 找到的 gain 几乎总 < 1-opt).
             # 保留 stall 时的 2-opt escape (低频, 有用)
 
-        # v25.19: optional periodic 2-opt pair swap (v1.1 quality feature).
-        # v25 removed it for speed; exposing it lets a quality stage trade
-        # a little time for a better basin without replacing the whole kernel.
-        try:
-            pair_every = int(os.environ.get("PROCESSOR_PAIR_SWAP_EVERY", "0"))
-        except ValueError:
-            pair_every = 0
-        if pair_every > 0 and rows > 4 and it % pair_every == 0:
+        # Stall-triggered 2-opt pair swap: only fire when 1-opt has no positive move (or explicit pair_every)
+        do_pair = (pair_every > 0 and rows > 4 and it % pair_every == 0) or (
+            rows > 4 and gain <= 1e-9 and (stall == 0 or stall % 24 == 0)
+        )
+        if do_pair:
             try:
                 p_i1, p_i2, p_gain = _best_pair_swap(cur, obj, P, obj.v, rows_idx)
             except Exception:
@@ -1282,12 +1405,13 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
                 j_old_arr[p_i1], j_old_arr[p_i2] = p_j2, p_j1
                 tabu_until[p_i1, p_j1] = it + tenure
                 tabu_until[p_i2, p_j2] = it + tenure
-                cur_score += p_gain
+                cur_score = obj.destroyed()
                 _delta_dirty = True
                 stall = 0
                 if cur_score > best_score + 1e-12:
                     best_score = cur_score
                     best = list(cur)
+                    best_stable_since = time.perf_counter()
                 continue
 
         if gain == -np.inf:
@@ -1890,160 +2014,33 @@ def _ils(P, v, init, time_budget, seed=20261201):
 _ADVICE_SCHEMA = {
     "type": "object",
     "properties": {
-        "reasoning": {"type": "string", "maxLength": 160},
         "strategy": {"type": "string",
                      "enum": ["guided_ruin", "grasp_restart", "keep_current"]},
         "focus_targets": {"type": "array", "items": {"type": "integer"}, "maxItems": 5},
-        "ruin_fraction": {"type": "number"},
-        "grasp_alpha": {"type": "number"},
-        "strategy_embedding": {
-            "type": "array", "items": {"type": "number", "minimum": 0, "maximum": 1},
-            "minItems": _STRATEGY_EMBEDDING_DIM, "maxItems": _STRATEGY_EMBEDDING_DIM,
-        },
+        "ruin_fraction": {"type": "number", "minimum": 0.05, "maximum": 0.25},
+        "tenure": {"type": "integer", "minimum": 5, "maximum": 28},
+        "pressure_level": {"type": "number", "minimum": -1, "maximum": 1},
         "gate_w": {"type": "array", "items": {"type": "number"},
                    "minItems": 4, "maxItems": 4},
         "gate_b": {"type": "number"},
-        # ★ v12 新增：演化压力调控 — LLM 决定演化怎么跑
-        "pressure_level": {"type": "number", "minimum": -1, "maximum": 1},
-        "mutation_rate": {"type": "number", "minimum": 0, "maximum": 0.3},
-        "elite_ratio": {"type": "number", "minimum": 0.1, "maximum": 0.6},
-        # ★ v24 新增：LLM 真正干活的三件事
-        "keep_searching": {"type": "boolean"},   # ① 早停审计: 假 plateau?
-        "extra_seconds": {"type": "number", "minimum": 0, "maximum": 5},
-        "restart_focus": {"type": "array", "items": {"type": "integer"}, "maxItems": 10},  # ② 跳跃方向
-        "restart_ruin_frac": {"type": "number", "minimum": 0.05, "maximum": 0.25},
-        # ★ v25.3 双映射 — LLM 直接输出莫比乌斯环拓扑指令
-        "mobius_action": {
-            "type": "object",
-            "properties": {
-                "directive": {"type": "string",
-                              "enum": ["sweep_front", "sweep_back", "bisect_open",
-                                       "orbit_shift", "focus_gate", "null"]},
-                "phase_offset": {"type": "integer", "minimum": -200, "maximum": 200},
-                "bisect_depth": {"type": "integer", "minimum": 1, "maximum": 3},
-                "subring_focus": {"type": "array", "items": {"type": "integer"}, "maxItems": 20},
-            },
-            "required": ["directive"],
-        },
+        "reasoning": {"type": "string", "maxLength": 40},
     },
-    "required": ["reasoning", "strategy", "focus_targets", "ruin_fraction",
-                 "grasp_alpha", "strategy_embedding", "gate_w", "gate_b",
-                 "pressure_level", "mutation_rate", "elite_ratio"],
+    "required": ["strategy", "focus_targets", "ruin_fraction", "tenure",
+                 "pressure_level", "gate_w", "gate_b", "reasoning"],
 }
 
 _REFLECT_INSTRUCTIONS = (
-    "你是火力分配优化器的反思式控制器。优化器把每个红方单位分配到一个蓝方目标，"
-    "目标是最大化期望毁伤价值：destroyed = Σ v[j] × (1 - ∏(1 - P[i][j])) 对所有攻击 j 的红方单位 i。"
-    "存活率 s[j] = ∏(1 - P[i][j]) 表示目标 j 没被任何攻击者命中的概率。"
-    "诊断数据告诉你：当前毁伤率、每个目标的残余价值 v[j]×s[j]、哪些单位移动代价最低、"
-    "哪些目标最被忽视（高残余 + 少攻击者）。\n\n"
-    "★ 你的核心任务是更新策略嵌入向量 strategy_embedding — 一个 8 维向量 θ ∈ [0,1]⁸，"
-    "直接控制优化器的每一个内部超参数（就像神经网络的 attention 权重控制信息流）。\n"
-    "θ 每个分量的含义（映射是线性的）：\n"
-    "  θ[0] → tabu_tenure      = 3 + 27×θ[0]       禁忌表长度。弱场景建议 0.6~0.8（保守），强场景 0.3~0.5\n"
-    "  θ[1] → focus_rate       = 0.9×θ[1]          AI 剪枝强度。弱场景建议 0.7~0.9（集中火力），强场景 0.2~0.4\n"
-    "  θ[2] → ruin_frac_mean   = 0.02 + 0.13×θ[2]  LNS 拆毁重建比例。弱场景 0.1~0.3，强场景 0.5~0.7\n"
-    "  θ[3] → ES 种群 μ        = 4 + 12×θ[3]        演化种群大小。弱场景 0.7~0.9（多试几个），强场景 0.3~0.5\n"
-    "  θ[4] → ES elite ratio   = 0.1 + 0.4×θ[4]     选择压力。毁伤率低 → 0.3~0.5（强选择），毁伤率高 → 0.1~0.2\n"
-    "  θ[5] → PR 打磨深度       = 10 + 90×θ[5]       Path Relinking waypoint 打磨。弱场景 0.6~0.8\n"
-    "  θ[6] → phase order      θ[6]>0.5 = ES_then_PR 否则 PR_then_ES。稀疏 P 矩阵 → ES 先\n"
-    "  θ[7] → explore weight   = 0.3 + 0.6×θ[7]      ILS 探索 vs 利用。毁伤率低 → 0.7~0.9（多探索）\n\n"
-    "★ 诊断驱动的 θ 更新规则：\n"
-    "  - destroy_rate < 0.8 (弱场景，毁伤率低): θ[2]↑, θ[3]↑, θ[7]↑  → 更多探索、更大种群、更大破坏\n"
-    "  - destroy_rate > 0.9 (强场景，毁伤率高): θ[0]↓, θ[4]↑, θ[1]↓ → 更强利用、短禁忌、重选择\n"
-    "  - 如果上轮 θ 没带来改进 (delta_vs_best ≤ 0): θ 必须做显著扰动（至少 2 个分量变化 > 0.15）\n"
-    "  - focus_targets 填需要加强攻击的目标编号（top_residual 里 attackers 少的）\n"
-    "  - ruin_fraction 取 0.02~0.15，grasp_alpha 取 0.05~0.5\n"
-    "  - strategy 选 guided_ruin / grasp_restart / keep_current\n\n"
-    "★ 你会收到 current_theta（上一轮的 θ）。用它作为起点，根据诊断做增量调整。\n"
-    "\n"
-    "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-    "★★ v9 新增：门控网络 gate_w[4] + gate_b — 禁忌搜索 × 神经网络 深度耦合 ★★\n"
-    "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-    "禁忌搜索每一步邻域评估都经过门控网络过滤：\n"
-    "  G[i][j] = sigmoid( gate_w[0]·P[i][j] + gate_w[1]·v[j]·s[j] + \n"
-    "                     gate_w[2]·δ(x[i]==j) + gate_w[3]·tabu_norm[i][j] + gate_b )\n"
-    "  delta_gated[i][j] = delta[i][j] × G[i][j]\n"
-    "\n"
-    "4 个特征的含义（超立方体禁忌搜索的每邻域 (i,j) 都算一次）：\n"
-    "  P[i][j]       命中概率\n"
-    "  v[j]·s[j]    目标 j 的残余价值\n"
-    "  δ(x[i]==j)    单位 i 当前是否正在打 j\n"
-    "  tabu_norm     禁忌表归一化（刚禁忌=0，快过期=1）\n"
-    "\n"
-    "门控权重 gate_w[4] 的语义：\n"
-    "  w₀ = gate_w[0] > 0  → 命中概率高的邻域被更积极探索\n"
-    "  w₁ = gate_w[1] > 0  → 残余价值高的邻域被更积极探索（弱场景应该大）\n"
-    "  w₂ = gate_w[2] < 0  → 当前打的目标不应频繁换（保持稳定性）\n"
-    "  w₃ = gate_w[3] > 0  → 禁忌快过期的邻域可以试探\n"
-    "  b  = gate_b    > 0  → 整体激进（弱场景）；< 0 → 整体保守（强场景）\n"
-    "\n"
-    "★ 诊断驱动的 gate_w 更新规则：\n"
-    "  - destroy_rate < 0.8 (弱场景): 加大 w₁(残余价值优先)、加大 gate_b(激进)\n"
-    "  - destroy_rate > 0.9 (强场景): 加大 w₀(命中概率优先)、减小 gate_b(保守)\n"
-    "  - 上轮没改进: w₁ 增加 > 0.2 或 gate_b 变化 > 0.3（显著扰动）\n"
-    "  - w₀,w₁ 通常在 0.2~1.2 范围；w₂ 通常在 -0.8~-0.1；w₃ 在 -0.8~0.5；b 在 -0.5~0.8\n"
-    "\n"
-    "★ 你会收到 current_gate_w 和 current_gate_b（上一轮的门控权重）。\n"
-    "  用它们作为起点做增量调整，不要每次从零开始。\n"
-    "\n"
-    "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-    "★★ v12 新增：演化压力调控 pressure_level / mutation_rate / elite_ratio ★★\n"
-    "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-    "优化器现在是**演化策略 (Evolutionary Strategy)**：在超立方体解空间上维护种群，\n"
-    "每轮做变异 mutation + 交叉 crossover + 精英选择。\n"
-    "你的 pressure 决定演化的'环境压力'，类比自然界：\n\n"
-    "  pressure_level ∈ [-1, +1]（高压→低压）：\n"
-    "    +1 高压 = 环境恶劣，必须大幅变异才能生存\n"
-    "       → mutation_rate 高 (0.12~0.20), elite_ratio 低 (0.15~0.25)\n"
-    "       → 适用于 destroy_rate < 0.85，诊断显示有大量残余未打击\n"
-    "       → 效果：种群多样性大，探索新 basin\n"
-    "     -1 低压 = 环境舒适，小修改就能活好\n"
-    "       → mutation_rate 低 (0.02~0.06), elite_ratio 高 (0.35~0.55)\n"
-    "       → 适用于 destroy_rate > 0.92，接近结构天花板\n"
-    "       → 效果：集中利用已有好解，精细化打磨\n"
-    "      0 常压 = 默认中间态\n"
-    "\n"
-    "  mutation_rate ∈ [0, 0.3]: 每个体翻多少分量（比例）\n"
-    "  elite_ratio  ∈ [0.1, 0.6]: 父代精英占比（(μ+λ) 选择压力）\n"
-    "\n"
-    "★ 诊断驱动的 pressure 更新规则：\n"
-    "  - destroy_rate < 0.85 且有 focus_targets → pressure_level > +0.3（加大探索）\n"
-    "  - destroy_rate > 0.92 且 delta 递减 → pressure_level < -0.3（集中利用）\n"
-    "  - 上轮没改进 (delta ≤ 0): pressure_level 至少 +0.2（打破停滞）\n"
-    "\n"
-    "  你可以同时输出显式 mutation_rate / elite_ratio 覆盖自动映射。\n"
-    "只输出符合 JSON schema 的对象，额外字段一律不要。"
-    "reasoning 不超过 120 个汉字，不要复述诊断数据；只返回一个完整 JSON 对象，不要 Markdown 代码块。"
-    "\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-    "★★ v24 核心改造：你真的要干活了！★★\n"
-    "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-    "θ/gating/focus_rows/cols 已经被关闭（全关后分更高）。"
-    "你的新任务是**直接指导搜索方向**，而不是调超参数。\n\n"
-    "① 早停审计 (keep_searching + extra_seconds):\n"
-    "   tabu 搜索触发 early stop (best 稳定 1.0s) 后，你判断这是**真 basin** 还是**假 plateau**：\n"
-    "   - 真 basin: destroy_rate 已经很高 (>0.9) + top_residual 的 attackers 都够 → keep_searching=false\n"
-    "   - 假 plateau: destroy_rate 低 (<0.85) + 有 underserved targets (attackers<med) → keep_searching=true, extra_seconds=2~5\n"
-    "   假 plateau 时多跑几秒就能爬到新高度！\n\n"
-    "② 跳跃方向 (restart_focus + restart_ruin_frac):\n"
-    "   Phase B restart 时，你**直接告诉优化器哪些目标需要集中火力**：\n"
-    "   restart_focus = underserved targets 编号 (top_residual 里 attackers 少的 3~8 个)\n"
-    "   restart_ruin_frac = 重建比例 (0.08~0.20, 场景越难越大)\n"
-    "   优化器会把你指定的 targets 里的单位全部撤掉重新分配 → 定向打击！\n\n"
-    "③ 重启决策 (strategy):\n"
-    "   strategy='guided_ruin' → 用 restart_focus 做定向 ruin-recreate (推荐)\n"
-    "   strategy='grasp_restart' → 全新 GRASP 起点\n"
-    "   strategy='keep_current' → 不重启, 当前解已经够好\n\n"
-    "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-    "★★ v25.4 Bridge Layer — 拓扑操作已自动化, 你只需高层决策 ★★\n"
-    "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-    "优化器内部跑在**莫比乌斯超环**上 —— 单侧拓扑空间 (Gray 序绕一圈翻面).\n"
-    "系统自带规则引擎自动处理拓扑操作: 绕多圈无增益+有预算 → 强制二分剪开;\n"
-    "预算光了 → 换相位重扫; 温和建议 → 锁定子环精修. 你不用管这些!\n\n"
-    "如果你想**显式覆盖**规则 (可选), 可填 mobius_action 字段:\n"
-    "  directive ∈ {bisect_open, sweep_back, orbit_shift, focus_gate, sweep_front}\n"
-    "  系统会校验合理性再执行. 不填或填 null → 规则引擎自动处理.\n"
-    "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+    "你是反无人机集群红蓝对抗武器-目标分配(WTA)的反思式决策控制器，"
+    "目标是最大化期望毁伤价值 F(x)=Σ v[j]*(1-∏(1-P[i,j]))。\n"
+    "根据输入的当前解诊断(destroy_rate、top_residual_targets及历史经验)，"
+    "单行紧凑输出下一轮搜索控制JSON参数(不要Markdown代码块、不要多余换行)：\n"
+    "1. focus_targets: 从top_residual_targets中选3~5个高残余价值且attackers偏少的目标编号；\n"
+    "2. strategy: 存在明显高残余欠覆盖目标选'guided_ruin'；陷入平台需大跳选'grasp_restart'；destroy_rate>0.93选'keep_current'；\n"
+    "3. ruin_fraction: LNS定向破坏重建比例(0.06~0.20，destroy_rate越低越大)；\n"
+    "4. tenure: 禁忌长度(6~22，小规模6~12，大规模12~20)；\n"
+    "5. pressure_level: 搜索演化压力(-1.0精细利用 ~ +1.0强探索；destroy_rate<0.85取正，>0.91取负)；\n"
+    "6. gate_w: 4维邻域门控权重[命中率w0(0.3~1.1), 残余价值w1(0.3~1.2), 稳定性w2(-0.6~-0.1), 禁忌衰减w3(-0.3~0.4)]，gate_b∈[-0.4,0.5]；\n"
+    "7. reasoning: 15个汉字以内简述关键调整依据。"
 )
 
 # ──────────────────────────────────────────────────────────────────────
@@ -2094,15 +2091,24 @@ def _scene_signature(P, survival_mean):
     return f"{_bucketize(dens, _DENSITY_BUCKETS)}_{_bucketize(dest, _DESTROY_RATE_BUCKETS)}"
 
 
-class ReflectionKnowledgeBase:
-    """反思知识图谱：signature → 演化/门控/θ 历史 + 冲突检测。
+def _scene_feature_vec(P, survival_mean, v=None):
+    """6-dim L2-normalized structural signature for cross-scene cosine similarity retrieval."""
+    rows, cols = P.shape
+    dens = min(rows / max(1.0, float(cols)), 10.0) / 5.0
+    p_mean = float(np.mean(P))
+    p_std = float(np.std(P))
+    nnz = float(np.mean(P > 0.05))
+    v_cv = float(np.std(v) / max(1e-9, float(np.mean(v)))) if v is not None else 0.3
+    dest = 1.0 - float(survival_mean)
+    vec = np.array([dens, p_mean * 3.0, p_std * 3.0, nnz, v_cv, dest], dtype=np.float64)
+    norm = float(np.linalg.norm(vec))
+    return (vec / norm).tolist() if norm > 1e-12 else vec.tolist()
 
-    支持增量更新、冲突检测、跨场景迁移。
-    存盘位置：processor_runtime 注入的 AUDIT_DIR（比赛时 Docker 自动挂载）。
-    """
+
+class ReflectionKnowledgeBase:
+    """反思知识图谱：signature + 结构特征余弦检索 → 演化/门控/θ 历史 + 冲突检测。"""
 
     def __init__(self):
-        # sig -> {"records": [...], "conflicts": int, "best_score": float}
         self.graph: dict[str, dict] = {}
 
     def _ensure_sig(self, sig):
@@ -2119,14 +2125,29 @@ class ReflectionKnowledgeBase:
                           pressure_dict=None, theta_raw=None,
                           gate_w=None, gate_b=None,
                           score=None, score_delta=None,
-                          reasoning=None):
-        """记录一轮反思的 evidence（增量更新）。"""
+                          reasoning=None, v=None):
+        """记录一轮反思的 evidence（增量更新 + 冲突消解标注）。"""
         sig = _scene_signature(P, survival_mean)
         node = self._ensure_sig(sig)
 
+        conflict_flag = False
+        if pressure_dict and node["records"]:
+            last_p = node["records"][-1].get("pressure")
+            if last_p and pressure_dict.get("pressure_level") is not None:
+                cur_pl = pressure_dict["pressure_level"]
+                last_pl = last_p.get("pressure_level", 0)
+                if cur_pl * last_pl < -0.3:
+                    node["conflicts"] += 1
+                    conflict_flag = True
+
+        status = "verified" if (score_delta is not None and score_delta > 1e-9) else (
+            "conflict" if conflict_flag else "observed"
+        )
         rec = {
             "round": round_idx,
             "phase": phase,
+            "revision": len(node["records"]) + 1,
+            "status": status,
             "timestamp": time.strftime('%Y-%m-%d %H:%M:%S'),
             "score": round(float(score), 2) if score is not None else None,
             "score_delta": round(float(score_delta), 2) if score_delta is not None else None,
@@ -2134,35 +2155,38 @@ class ReflectionKnowledgeBase:
             "theta": list(theta_raw) if theta_raw is not None else None,
             "gate_w": list(gate_w) if gate_w is not None else None,
             "gate_b": round(float(gate_b), 4) if gate_b is not None else None,
+            "feature_vec": _scene_feature_vec(P, survival_mean, v=v),
             "reasoning_snippet": (reasoning or "")[:200],
         }
-
-        # 冲突检测：同一 phase 的压力方向相反
-        if pressure_dict and node["records"]:
-            last_p = node["records"][-1].get("pressure")
-            if last_p and pressure_dict.get("pressure_level") is not None:
-                cur_pl = pressure_dict["pressure_level"]
-                last_pl = last_p.get("pressure_level", 0)
-                # 高压 ↔ 低压 方向反转 → 冲突
-                if cur_pl * last_pl < -0.3:
-                    node["conflicts"] += 1
-
         node["records"].append(rec)
         if score is not None and score > node["best_score"]:
             node["best_score"] = float(score)
-
         return sig
 
-    def query(self, P, survival_mean):
-        """跨场景迁移：同 signature 场景加载历史知识。"""
+    def query(self, P, survival_mean, v=None):
+        """跨场景迁移：优先精确签名已验证经验，其次跨桶余弦相似度(>=0.88)迁移。"""
         sig = _scene_signature(P, survival_mean)
         node = self.graph.get(sig)
-        if not node or not node["records"]:
-            return None
-        # 返回最有用的 record（score_delta > 0 的最后一条）
-        good = [r for r in node["records"]
-                if r.get("score_delta") is not None and r["score_delta"] > 0]
-        return good[-1] if good else node["records"][-1]
+        if node and node["records"]:
+            good = [r for r in node["records"]
+                    if r.get("score_delta") is not None and r["score_delta"] > 0]
+            if good:
+                return max(good, key=lambda r: float(r.get("score_delta", 0.0)))
+            return node["records"][-1]
+
+        qvec = np.asarray(_scene_feature_vec(P, survival_mean, v=v), dtype=np.float64)
+        best_sim = 0.88
+        best_rec = None
+        for other_node in self.graph.values():
+            for rec in other_node.get("records", ()):
+                fvec = rec.get("feature_vec")
+                if fvec is not None:
+                    sim = float(np.dot(qvec, np.asarray(fvec, dtype=np.float64)))
+                    bonus = 0.02 if (rec.get("score_delta") or 0.0) > 0 else 0.0
+                    if sim + bonus > best_sim:
+                        best_sim = sim + bonus
+                        best_rec = rec
+        return best_rec
 
     def stats(self):
         return {sig: {
@@ -2189,7 +2213,7 @@ _EXPERIENCE = {}
 class _FakeAdvisor:
     """Offline plumbing test: static advice + θ-tuning without network calls."""
 
-    def complete(self, stage, instructions, data, schema, *, budget=None):
+    def complete(self, stage, instructions, data, schema, *, budget=None, **_kwargs):
         diag = data.get("diagnostics", {})
         destroy_rate = diag.get("destroy_rate", 0.5)
         top_res = diag.get("top_residual_targets", [])
@@ -2283,26 +2307,26 @@ class _FakeAdvisor:
         }
 
 
-def _diagnose(cur, P, v, top_k=15):
+def _diagnose(cur, P, v, top_k=8):
     """Compact diagnostics for the LLM: residual value & crowding per target."""
     rows, cols = P.shape
     rows_idx = np.arange(rows)
-    cur_arr = np.asarray(cur)
+    cur_arr = np.asarray(cur, dtype=np.int64)
     counts = np.bincount(cur_arr, minlength=cols)
-    surv = np.ones(cols)
-    for i, j in enumerate(cur):
-        surv[j] *= (1.0 - P[i, j])
+    surv = np.ones(cols, dtype=np.float64)
+    np.multiply.at(surv, cur_arr, 1.0 - P[rows_idx, cur_arr])
     residual = v * surv
-    top = np.argsort(residual)[::-1][:top_k]
+    k = min(top_k, cols)
+    top = np.argsort(residual)[::-1][:k]
     p_own = np.minimum(P[rows_idx, cur_arr], 1.0 - _EPS)
     marginal = v[cur_arr] * surv[cur_arr] * p_own / (1.0 - p_own)
     destroyed = float(np.dot(v, 1.0 - surv))
     return {
         "rows": rows, "cols": cols,
-        "density": round(rows / cols, 3),
-        "destroy_rate": round(destroyed / float(v.sum()), 4),
+        "density": round(rows / max(1, cols), 3),
+        "destroy_rate": round(destroyed / max(1e-9, float(v.sum())), 4),
         "attackers_per_target_p90": int(np.percentile(counts, 90)),
-        "cheapest_units_to_move": [int(i) for i in np.argsort(marginal)[:top_k]],
+        "cheapest_units_to_move": [int(i) for i in np.argsort(marginal)[:min(6, rows)]],
         "top_residual_targets": [
             {"target": int(j), "value": round(float(v[j]), 2),
              "residual": round(float(residual[j]), 2),
@@ -2693,383 +2717,391 @@ class _ALNSDestroyPool:
                 for n in self.names}
 
 
-def _reflect_loop(P, v, inits, budget, scene_name, client):
+def _reflect_loop(P, v, p1_init, budget, scene_name, client):
+    """P1-inherited overlapped LLM reflection + multi-neighborhood k-opt evolution loop.
+
+    1. Starts strictly from P1 baseline (`p1_init`) and launches the per-scene real LLM
+       reflection request immediately at t=0 in a single background worker thread.
+    2. Overlaps diversified multi-start + Tabu + exact 1/2/3-opt polish while waiting for
+       the real LLM response (using KB-migrated parameters when available).
+    3. Applies up to `PROCESSOR_MAX_REFLECTION_ROUNDS` (default 2) genuine LLM-guided
+       reflection rounds (focused LNS + gated Tabu + Path Relinking + k-opt polish),
+       recording full audit logs and updating `_REFLECTION_KB` with conflict detection.
     """
-    v8 Reflective optimization loop with LLM-as-controller (θ embedding).
-
-    v15 多起点多分搜索 (island model):
-      Phase A 构造 N=5 个多样化起点，每个独立跑 tabu，各自拥有独立 tabu
-      记忆 → 起点间连线在超立方体上被物理断开。不重回一处，真正多分搜索。
-      5 个起点 = Hungarian / noisy-Hungarian / prob-greedy / value-greedy / block.
-
-    Core coupling idea: the LLM is NOT an external advisor that gives
-    high-level "try harder" tips.  It is a CONTROLLER that emits a low-dim
-    strategy embedding θ which dynamically tunes EVERY internal hyperparameter
-    of the search — tabu tenure, pruning intensity, ES population size,
-    Path Relinking depth, ILS ruin fraction, phase execution order.
-
-    This is exactly how attention gates work in neural nets: one vector
-    controls information flow through the whole computation graph.
-    The search algorithm's delta is the "gradient"; θ is the "weights"
-    that modulate how that gradient is used.
-
-    Phase A 多起点独立 tabu — 每个起点独立 tabu 记忆，互不干扰（超立方体连线断开）。
-    Phase B  up to 3 LLM rounds — each can UPDATE θ (learning!), plus
-             standard advice; audit trail records θ before/after.
-    Phase C  ILS polish — θ controls ruin frac, explore weight, pruning.
-    Phase D  PR + ES — θ controls execution order, PR depth, ES μ/elite.
-    """
-    rng = np.random.default_rng(20261201)
-    deadline = time.perf_counter() + budget
-    rounds = []
-
-    # Step 0: init = inits[0] 作为代表 (KB 查询、门控启发式初始化)
-    init = inits[0] if isinstance(inits, (list, tuple)) else inits
-    if not isinstance(inits, (list, tuple)):
-        inits = [inits]
-
-    # ── Step 1: initialize θ + gating + 跨场景迁移 ─────────────────
-    # 1) 旧的 _EXPERIENCE (rows, cols) 精确匹配
-    exp = _EXPERIENCE.get((P.shape[0], P.shape[1]))
-
-    # 2) ★ 子任务 3 补强：KB.query 跨场景泛化迁移
-    init_obj = _IncrementalObjective(P, v, init)
-    kb_hit = _REFLECTION_KB.query(P, init_obj.survival.mean())
-    if kb_hit and not exp:
-        # KB 有更泛化的知识 → 用它初始化
-        exp = {}
-        if kb_hit.get("theta"):
-            exp["theta_embedding"] = kb_hit["theta"]
-        if kb_hit.get("gate_w"):
-            exp["gate_w"] = kb_hit["gate_w"]
-        if kb_hit.get("gate_b") is not None:
-            exp["gate_b"] = kb_hit["gate_b"]
-        exp["advice"] = {"reasoning": f"KB migration from signature query"}
-
-    if exp and isinstance(exp, dict) and "theta_embedding" in exp:
-        theta_raw = exp["theta_embedding"]
-    else:
-        theta_raw = _default_theta(P, v)
-    theta = _theta_params(theta_raw)
-
-    # ★ v9: 初始化门控网络 — 和 θ 一起从经验或启发式来
-    if exp and isinstance(exp, dict) and "gate_w" in exp:
-        gating = TabuGating(w=exp["gate_w"], b=exp.get("gate_b", 0.0))
-    else:
-        # 先用 Hungarian init 算一次 survival，启发式设 w/b
-        _init_obj = _IncrementalObjective(P, v, init)
-        gating = _default_gating(P, v, _init_obj.survival)
-
-    # All distinct good solutions seen so far — used by Phase D.
-    candidates: list[tuple[list[int], float]] = []
-
-    _t_start = time.perf_counter()
-
-    # ── Phase A: Hungarian 深度 tabu，但为 Phase B 的 LLM 反思预留时间 ──
-    # 旧实现让 Phase A 用满整个 deadline，导致后面的 LLM 轮次永远不会执行。
-    # 默认保留 40% 预算给反思/演化；可用环境变量覆盖，设为 0 可恢复旧行为。
-    # ★ v24.3: reserve_fraction 改回 0.7 — Phase A 拿 30% 预算 = 18s
-    # early stop 1.0s 触发后 ~1.3s return, 给 Phase B 留 ~40s 但 Phase B 只跑 2-3s
-    reserve_fraction = float(os.environ.get("PROCESSOR_REFLECTION_RESERVE_FRACTION", "0.7"))
-    reserve_fraction = max(0.0, min(0.85, reserve_fraction))
-    phase_a_budget = max(0.5, budget * (1.0 - reserve_fraction))
-    phase_a_deadline = min(deadline, time.perf_counter() + phase_a_budget)
-    best, best_score, phase_a_mobius = _tabu_search(inits[0], P, v, phase_a_deadline,
-                                     theta=None, gating=None)  # v23: 关 theta/gating
-    # ★ 不要 Phase A 后全量重算 — tabu_search 增量累积是正确的, _destroyed_value 会漂移!
-    candidates = _add_candidate(candidates, best, best_score)
-    phase_a_scores = [best_score]
-    hun_score = best_score
-
-    # 选全局 best (目前只有 Hungarian)
-    rounds.append({"round": 1, "phase": "A_hungarian_tabu",
-                   "score": round(best_score, 2), "delta_vs_best": 0.0,
-                   "phase_a_start_scores": [round(s, 2) for s in phase_a_scores],
-                   "theta_snapshot": {k: v for k, v in theta.items() if k != "theta_raw"},
-                   "gating_available": gating.to_dict(),
-                   "n_candidates": len(candidates)})
-
-
-    # ★ v25: ReEvo + ALNS adaptive destroy operators
-    # - Elite pool (Resende 2023 GRASP+PR)
-    # - REMO failure memory (mistake notebook)
-    # - ALNS destroy pool: 4 ops + roulette wheel + EMA weight update
-    prev_advice = exp.get("advice") if exp and isinstance(exp, dict) else None
-    failure_mem = _FailureMemory()
-    alns = _ALNSDestroyPool()
-    r_loop = 2
-    phase_b_max_s = float(os.environ.get("PROCESSOR_PHASE_B_MAX_S", "35"))
-    phase_b_deadline = min(deadline, time.perf_counter() + phase_b_max_s)
-    stagnation = 0
-    last_mobius = phase_a_mobius
-
-    # ──────────────────────────────────────────────────────────────────────
-    # ★ v25.7 流水线并行: LLM 预请求 + Bridge Loop 多轮 (零 LLM)
-    #
-    # 队长 README: "约束: 必须有真实 LLM 调用证据 (审计日志)"
-    # 所以不能全 Bridge solo — 但可以:
-    #   1) 后台线程预发 Phase B LLM 请求 (8s)
-    #   2) 主线程 Bridge Loop 多轮 (4 轮 × 0.3s = 2.5s, 零 LLM)
-    #   → 两者完全重叠! 等 LLM 回来做审计 + final polish
-    #
-    # 时间: max(2.5s, 8s) + 0.3s = ~8.3s (比 v25.5 串行 10.6s 省 22%)
-    # ──────────────────────────────────────────────────────────────────────
     import threading as _th
-    _bg_llm_result = [None]  # 后台线程写 [advice_dict 或 Exception]
+
+    rng = np.random.default_rng(20261201)
+    t_enter = time.perf_counter()
+    deadline = t_enter + budget
+    rounds = []
+    rows, cols = P.shape
+    is_small = rows <= 80
+
+    init = [int(x) for x in (p1_init[0] if (isinstance(p1_init, (list, tuple)) and p1_init and isinstance(p1_init[0], (list, tuple))) else p1_init)]
+    p1_obj = _IncrementalObjective(P, v, init)
+    p1_score = p1_obj.destroyed()
+    p1_surv_mean = float(p1_obj.survival.mean())
+
+    # ── Step 1: Query Subtask-3 Knowledge Graph (exact signature or cosine similarity) ──
+    exp = _EXPERIENCE.get((rows, cols))
+    kb_hit = _REFLECTION_KB.query(P, p1_surv_mean, v=v)
+    kb_prior_summary = None
+    if kb_hit:
+        kb_prior_summary = {
+            "status": kb_hit.get("status", "observed"),
+            "revision": kb_hit.get("revision", 1),
+            "score_delta": kb_hit.get("score_delta"),
+            "gate_w": kb_hit.get("gate_w"),
+            "gate_b": kb_hit.get("gate_b"),
+            "pressure": kb_hit.get("pressure"),
+        }
+        if not exp:
+            exp = {}
+            if kb_hit.get("theta"):
+                exp["theta_embedding"] = kb_hit["theta"]
+            if kb_hit.get("gate_w"):
+                exp["gate_w"] = kb_hit["gate_w"]
+            if kb_hit.get("gate_b") is not None:
+                exp["gate_b"] = kb_hit["gate_b"]
+
+    theta_raw = exp["theta_embedding"] if (exp and isinstance(exp, dict) and "theta_embedding" in exp) else _default_theta(P, v)
+    theta = _theta_params(theta_raw)
+    if exp and isinstance(exp, dict) and "gate_w" in exp:
+        kb_gating = TabuGating(w=exp["gate_w"], b=exp.get("gate_b", 0.0))
+    else:
+        kb_gating = _default_gating(P, v, p1_obj.survival)
+
+    # ── Step 2: Launch real LLM reflection request IMMEDIATELY at t≈0 on P1 diagnostics ──
+    init_diag = _diagnose(init, P, v, top_k=8)
+    _bg_llm_result = [None]
     _bg_llm_error = [None]
+    _bg_llm_elapsed = [0.0]
 
     def _bg_llm_worker():
+        t0 = time.perf_counter()
         try:
-            diag = _diagnose(best, P, v)
-            fm_summary = failure_mem.recent_summary(n=5)
-            alns_best = alns.recent_best()
-            alns_stats = alns.summary()
-            # 构造拓扑诊断
-            if last_mobius:
-                mm_lines = [
-                    f"Moebius loops: {last_mobius['moebius_loops']}",
-                    f"Orbit no-gain: {last_mobius['orbit_no_gain']}",
-                    f"Cut budget left: {last_mobius['cut_budget_left']}",
-                    f"Stall iters: {last_mobius['stall_iters']}",
-                ]
-                if last_mobius["orbit_no_gain"] >= 2:
-                    mm_lines.append("  ⚠ 已绕 ≥2 圈无增量 → 换 basin")
-                if last_mobius["cut_budget_left"] > 0:
-                    mm_lines.append(f"  ✓ 可做 bisect (预算 {last_mobius['cut_budget_left']})")
-                mobius_ctx = "\n".join(mm_lines)
-            else:
-                mobius_ctx = "Phase A just finished"
-
-            advice = client.complete(
-                "processor_reflection", _REFLECT_INSTRUCTIONS,
-                {"scene": scene_name, "diagnostics": diag,
-                 "history": rounds[-1:] if rounds else [],
-                 "previous_advice": prev_advice,
-                 "failure_memory": fm_summary,
-                 "alns_best_op": alns_best,
-                 "alns_stats": alns_stats,
-                 "mobius_topology": mobius_ctx,
-                 "mobius_meta": last_mobius or {}},
-                _ADVICE_SCHEMA,
-                budget=max(8.0, min(20.0, phase_b_max_s - 2.0)),
-            )
+            req_payload = {
+                "scene": scene_name,
+                "diagnostics": init_diag,
+            }
+            if kb_prior_summary is not None:
+                req_payload["kb_prior"] = kb_prior_summary
+            call_budget = max(3.0, min(12.0, budget - 0.4))
+            try:
+                advice = client.complete(
+                    "processor_reflection",
+                    _REFLECT_INSTRUCTIONS,
+                    req_payload,
+                    _ADVICE_SCHEMA,
+                    budget=call_budget,
+                    max_output_tokens=160,
+                    enable_thinking=False,
+                    temperature=0.1,
+                )
+            except TypeError:
+                advice = client.complete(
+                    "processor_reflection",
+                    _REFLECT_INSTRUCTIONS,
+                    req_payload,
+                    _ADVICE_SCHEMA,
+                    budget=call_budget,
+                )
             _bg_llm_result[0] = advice
         except Exception as exc:
             _bg_llm_error[0] = exc
+        finally:
+            _bg_llm_elapsed[0] = time.perf_counter() - t0
 
     llm_thread = _th.Thread(target=_bg_llm_worker, daemon=True)
     llm_thread.start()
     _llm_launch_t0 = time.perf_counter()
 
-    # ══════════════════════════════════════════════════════════════════════
-    # ★ 主线程: Bridge Loop 多轮 (零 LLM, 拓扑优化循环)
-    # 同时后台 LLM 在跑 (8s) — Bridge Loop 2.5s 完全在 8s 内重叠!
-    # ══════════════════════════════════════════════════════════════════════
-    while time.perf_counter() < min(deadline - 1.5, phase_b_deadline):
-        remaining = min(deadline, phase_b_deadline) - time.perf_counter()
-        if remaining < 1.8:
+    # ── Step 3: Overlap diversified local search + exact k-opt polish while LLM runs ──
+    best, best_score = _fast_k_opt_polish(
+        list(init), P, v,
+        deadline=min(deadline, time.perf_counter() + (0.05 if is_small else 0.18)),
+        max_rounds=8, do_3opt=True,
+    )
+    candidates: list[tuple[list[int], float]] = _add_candidate([], best, best_score)
+
+    inits = _diversified_inits(P, v, n=4 if is_small else 5)
+    alns = _ALNSDestroyPool()
+    failure_mem = _FailureMemory()
+
+    # Minimum search window (so fake-LLM offline tests still run multi-start quality search)
+    # and maximum overlap window (so real-LLM runs finish right when Qwen returns).
+    min_overlap_s = 0.03 if is_small else 0.28
+    max_overlap_s = 0.16 if is_small else 0.88
+    overlap_start = time.perf_counter()
+    es_pre = 0.04 if is_small else 0.14
+
+    for idx_s, cand_init in enumerate(inits):
+        now = time.perf_counter()
+        elapsed_ov = now - overlap_start
+        if now >= deadline - 0.35 or elapsed_ov >= max_overlap_s:
             break
-        if stagnation >= 4:
+        if idx_s >= 2 and not llm_thread.is_alive() and elapsed_ov >= min_overlap_s:
             break
-
-        # ── Bridge solo advice (零 LLM, 规则引擎主导) ──
-        advice = {"strategy": "guided_ruin",
-                  "reasoning": "BRIDGE_LOOP (v25.7 流水线并行)",
-                  "restart_focus": [], "restart_ruin_frac": 0.12,
-                  "mobius_action": None}
-
-        strat = "guided_ruin"
-        llm_focus = []
-        llm_frac = 0.12
-
-        # REMO failure memory
-        if failure_mem.is_known_failure(llm_focus, best_score):
-            strat = "grasp_restart"
-
-        # ── Pick start ──
-        use_alns = (rng.random() < 0.40 and stagnation >= 1)
-        if use_alns:
-            op_name = alns.select(rng)
-            frac = float(np.clip(llm_frac, 0.05, 0.25))
-            victims = _ALNSDestroyPool.OPS[op_name](best, P, v, rng, frac=frac)
-            start = _alns_greedy_recreate(best, P, v, victims, rng, top_n=5)
-            start_tag = f"alns_{op_name}"
-        elif strat == "grasp_restart" or not llm_focus:
-            start = _grasp_solution(P, v, rng,
-                                    alpha=float(rng.uniform(0.15, 0.45)))
-            start_tag = "grasp"
-        else:
-            start_tag = "unknown"
-            continue
-
-        # ── tabu polish + Bridge 双映射 ──
-        sub_dl = min(deadline, time.perf_counter() + 0.3)
-        _bridge_action = _mobius_bridge(
-            last_mobius or {"orbit_no_gain": 0, "cut_budget_left": 0},
-            advice, rows=P.shape[0],
+        c_pol, c_sc = _fast_k_opt_polish(
+            list(cand_init), P, v,
+            deadline=min(deadline, now + (0.03 if is_small else 0.09)),
+            max_rounds=5, do_3opt=not is_small,
         )
-        loc, loc_score, mobius_meta = _tabu_search(start, P, v, sub_dl,
-                                                    theta=None, gating=None,
-                                                    mobius_action=_bridge_action)
+        sub_dl = min(deadline - 0.25, time.perf_counter() + (0.05 if is_small else 0.15))
+        if sub_dl > time.perf_counter() + 0.01:
+            c_pol, c_sc, _ = _tabu_search(
+                c_pol, P, v, sub_dl,
+                theta=theta if kb_hit else None,
+                gating=kb_gating if kb_hit else None,
+                early_stop_s=es_pre,
+            )
+            c_pol, c_sc = _fast_k_opt_polish(
+                c_pol, P, v,
+                deadline=min(deadline, time.perf_counter() + (0.02 if is_small else 0.06)),
+                max_rounds=4, do_3opt=True,
+            )
+        candidates = _add_candidate(candidates, c_pol, c_sc)
+        if c_sc > best_score + 1e-12:
+            best, best_score = c_pol, c_sc
+
+    # While LLM is still in flight on large scenes, run fast ALNS + k-opt iterations
+    alns_iter = 0
+    while llm_thread.is_alive() and (time.perf_counter() - overlap_start) < max_overlap_s and time.perf_counter() < deadline - 0.35:
+        op_name = alns.select(rng)
+        victims = _ALNSDestroyPool.OPS[op_name](best, P, v, rng, frac=0.10)
+        cand = _alns_greedy_recreate(best, P, v, victims, rng, top_n=4)
+        sub_dl = min(deadline - 0.30, time.perf_counter() + (0.04 if is_small else 0.11))
+        loc, loc_sc, _ = _tabu_search(cand, P, v, sub_dl, early_stop_s=0.05)
+        loc, loc_sc = _fast_k_opt_polish(
+            loc, P, v,
+            deadline=min(deadline, time.perf_counter() + 0.04),
+            max_rounds=4, do_3opt=False,
+        )
+        alns.update(op_name, loc_sc - best_score)
+        candidates = _add_candidate(candidates, loc, loc_sc)
+        if loc_sc > best_score + 1e-12:
+            best, best_score = loc, loc_sc
+        alns_iter += 1
+        if alns_iter >= 4:
+            break
+
+    rounds.append({
+        "round": 1,
+        "phase": "A_p1_inherited_presearch",
+        "p1_score": round(p1_score, 2),
+        "score": round(best_score, 2),
+        "delta_vs_p1": round(best_score - p1_score, 2),
+        "kb_migrated": kb_hit is not None,
+        "n_candidates": len(candidates),
+    })
+
+    # ── Step 4: Join real LLM thread (never skip model; wait within scene budget) ──
+    rem_for_join = max(0.5, min(12.0, deadline - time.perf_counter() - (0.12 if is_small else 0.35)))
+    llm_thread.join(timeout=rem_for_join)
+
+    llm_ok = False
+    if _bg_llm_error[0] is not None:
+        real_advice = {
+            "strategy": "guided_ruin",
+            "reasoning": f"LLM failed ({_bg_llm_error[0]})",
+            "focus_targets": [t["target"] for t in init_diag["top_residual_targets"][:4]],
+            "ruin_fraction": 0.12,
+            "tenure": 10 if is_small else 15,
+            "pressure_level": 0.2,
+        }
+    elif _bg_llm_result[0] is not None and isinstance(_bg_llm_result[0], dict):
+        real_advice = _bg_llm_result[0]
+        llm_ok = True
+    else:
+        real_advice = {
+            "strategy": "guided_ruin",
+            "reasoning": "LLM timeout fallback",
+            "focus_targets": [t["target"] for t in init_diag["top_residual_targets"][:4]],
+            "ruin_fraction": 0.12,
+            "tenure": 10 if is_small else 15,
+            "pressure_level": 0.2,
+        }
+
+    # ── Step 5: Translate LLM reflection parameters into search controller ──
+    llm_theta = dict(theta)
+    raw_theta = real_advice.get("strategy_embedding")
+    if raw_theta is not None:
+        try:
+            llm_theta = _theta_params(_normalize_theta(raw_theta))
+        except Exception:
+            pass
+    if "tenure" in real_advice and isinstance(real_advice["tenure"], (int, float)):
+        llm_theta["tabu_tenure"] = int(np.clip(int(round(real_advice["tenure"])), 4, 30))
+    real_frac = float(np.clip(
+        float(real_advice.get("restart_ruin_frac") or real_advice.get("ruin_fraction") or 0.12),
+        0.05, 0.25,
+    ))
+    llm_theta["ruin_frac_mean"] = real_frac
+
+    llm_gating = None
+    llm_pressure = 0.0
+    try:
+        llm_pressure = float(np.clip(float(real_advice.get("pressure_level", 0.0)), -1.0, 1.0))
+        llm_w = real_advice.get("gate_w")
+        llm_b = float(real_advice.get("gate_b", 0.0))
+        if llm_w is not None and len(llm_w) == 4:
+            llm_gating = TabuGating(w=[float(x) for x in llm_w], b=llm_b)
+        else:
+            llm_gating = TabuGating(w=list(kb_gating.w), b=float(kb_gating.b))
+        llm_gating.pressure_level = llm_pressure
+    except Exception:
+        llm_gating = None
+
+    real_focus = real_advice.get("restart_focus") or real_advice.get("focus_targets") or []
+    real_focus_set = {
+        int(t) for t in real_focus
+        if isinstance(t, (int, float)) and 0 <= int(t) < cols
+    }
+    if not real_focus_set:
+        cur_diag = _diagnose(best, P, v, top_k=6)
+        real_focus_set = {int(t["target"]) for t in cur_diag["top_residual_targets"][:4]}
+    real_strat = str(real_advice.get("strategy", "guided_ruin"))
+
+    try:
+        max_ref_rounds = int(os.environ.get("PROCESSOR_MAX_REFLECTION_ROUNDS", "2"))
+    except ValueError:
+        max_ref_rounds = 2
+    max_ref_rounds = max(1, min(3, max_ref_rounds))
+
+    grad_top = None
+    try:
+        grad = _compute_surrogate_gradient(best, P, v)
+        grad_top = {}
+        for tgt in real_focus_set:
+            col_grad = grad[:, tgt]
+            finite_mask = np.isfinite(col_grad)
+            if np.any(finite_mask):
+                valid = col_grad[finite_mask]
+                all_rows = np.arange(rows)[finite_mask]
+                top_rows = np.argsort(-valid)[:6]
+                grad_top[tgt] = all_rows[top_rows].tolist()
+    except Exception:
+        grad_top = None
+
+    # ── Step 6: Execute genuine LLM-guided reflection evolution rounds ──
+    es_post = 0.045 if is_small else 0.11
+    step_tabu_s = 0.07 if is_small else 0.18
+    pre_llm_best_score = best_score
+
+    for r_idx in range(1, max_ref_rounds + 1):
+        if time.perf_counter() >= deadline - 0.03:
+            break
+        score_before = best_score
+
+        if r_idx == 1:
+            if real_strat == "grasp_restart":
+                cand_start = _apply_advice_round(best, P, v, rng, {
+                    "strategy": "guided_ruin",
+                    "focus_targets": list(real_focus_set),
+                    "ruin_fraction": min(0.22, real_frac * 1.3),
+                })
+                start_tag = "llm_guided_recreate"
+            elif real_strat == "keep_current":
+                cand_start = _focused_ruin_recreate(
+                    best, P, v, rng, frac=max(0.05, real_frac * 0.65), focus_cols=list(real_focus_set)
+                )
+                start_tag = "llm_fine_focus"
+            else:
+                cand_start = _llm_guided_restart(
+                    best, P, v, rng, real_focus_set, real_frac, grad_top_hint=grad_top
+                )
+                start_tag = "llm_guided_restart"
+        else:
+            # Round 2+: combine top 2 distinct elite solutions via Path Relinking or pressure-modulated focus LNS
+            if len(candidates) >= 2 and candidates[1][1] > best_score * 0.985:
+                pr_dl = min(deadline - 0.04, time.perf_counter() + (0.05 if is_small else 0.12))
+                cand_start, _ = _path_relink(
+                    best, candidates[1][0], P, v, pr_dl,
+                    tabu_tenure=llm_theta.get("tabu_tenure", 12),
+                    local_steps=16 if is_small else 24,
+                    theta=llm_theta,
+                )
+                cand_start = _focused_ruin_recreate(
+                    cand_start, P, v, rng,
+                    frac=float(np.clip(real_frac * (1.15 if llm_pressure >= 0 else 0.75), 0.04, 0.22)),
+                    focus_cols=list(real_focus_set),
+                )
+                start_tag = "llm_path_relink_focus"
+            else:
+                adj_frac = float(np.clip(real_frac * (1.25 if llm_pressure >= 0 else 0.75), 0.05, 0.24))
+                cand_start = _llm_guided_restart(
+                    best, P, v, rng, real_focus_set, adj_frac, grad_top_hint=grad_top
+                )
+                start_tag = "llm_pressure_restart"
+
+        t_dl = min(deadline - 0.03, time.perf_counter() + step_tabu_s)
+        loc, loc_score, _ = _tabu_search(
+            cand_start, P, v, t_dl,
+            tenure=llm_theta.get("tabu_tenure", 14),
+            focus_cols= sorted(real_focus_set) if (llm_pressure < -0.2 and len(real_focus_set) >= 3) else None,
+            theta=llm_theta,
+            gating=llm_gating,
+            early_stop_s=es_post,
+        )
+        loc, loc_score = _fast_k_opt_polish(
+            loc, P, v,
+            deadline=min(deadline, time.perf_counter() + (0.03 if is_small else 0.08)),
+            max_rounds=6, do_3opt=True,
+        )
         candidates = _add_candidate(candidates, loc, loc_score)
-        if use_alns:
-            alns.update(op_name, loc_score - best_score)
-        last_mobius = mobius_meta
-
-        failure_mem.record(llm_focus, loc_score, best_score, llm_frac,
-                           note=f"{strat}/{start_tag}")
-
         if loc_score > best_score + 1e-12:
             best, best_score = loc, loc_score
-            stagnation = 0
-        else:
-            stagnation += 1
 
-        entry = {"round": r_loop, "phase": "B_multi_start",
-                 "score": round(loc_score, 2),
-                 "delta_vs_best": round(loc_score - best_score, 2),
-                 "strategy": strat, "start_tag": start_tag,
-                 "alns_op": op_name if use_alns else None,
-                 "mobius_loops": mobius_meta["moebius_loops"],
-                 "mobius_orbit_nogain": mobius_meta["orbit_no_gain"],
-                 "mobius_cut_streak": mobius_meta["cut_streak"],
-                 "restart_focus": list(llm_focus)[:5],
-                 "restart_ruin_frac": round(float(llm_frac), 3),
-                 "elite_n": len(candidates),
-                 "reasoning": "BRIDGE_LOOP v25.7"}
-        rounds.append(entry)
-        r_loop += 1
+        delta_round = best_score - score_before
+        cur_obj = _IncrementalObjective(P, v, best)
+        _REFLECTION_KB.record_reflection(
+            P, float(cur_obj.survival.mean()),
+            round_idx=r_idx,
+            phase=f"B_llm_round_{r_idx}",
+            pressure_dict={"pressure_level": llm_pressure},
+            theta_raw=llm_theta.get("theta_raw"),
+            gate_w=list(llm_gating.w) if llm_gating is not None else None,
+            gate_b=float(llm_gating.b) if llm_gating is not None else None,
+            score=best_score,
+            score_delta=best_score - p1_score,
+            reasoning=str(real_advice.get("reasoning", "")),
+            v=v,
+        )
+        rounds.append({
+            "round": len(rounds) + 1,
+            "phase": f"B_llm_reflection_{r_idx}",
+            "llm_ok": llm_ok,
+            "llm_ms": int(_bg_llm_elapsed[0] * 1000),
+            "score": round(loc_score, 2),
+            "best_score": round(best_score, 2),
+            "delta_vs_prev": round(delta_round, 3),
+            "delta_vs_p1": round(best_score - p1_score, 3),
+            "strategy": real_strat,
+            "start_tag": start_tag,
+            "focus_targets": sorted(real_focus_set)[:5],
+            "ruin_fraction": round(real_frac, 3),
+            "tenure": llm_theta.get("tabu_tenure", 14),
+            "llm_pressure": round(llm_pressure, 3),
+            "llm_gating_used": llm_gating is not None,
+            "reasoning": str(real_advice.get("reasoning", "")),
+        })
 
-    # ══════════════════════════════════════════════════════════════════════
-    # ★ 等后台 LLM 返回 → 审计证据! → 用 LLM 真正干活!
-    # v25.8 修复: LLM 返回的 θ/gate/pressure 全丢了!
-    #   - strategy_embedding → _theta_params() → tabu tenure/focus_rate
-    #   - gate_w[4] + gate_b + pressure_level → TabuGating → tabu delta 偏置
-    #   - restart_focus + mobius_action → 原本就用
-    # ══════════════════════════════════════════════════════════════════════
-    _llm_wait = max(0.0, 8.0 - (time.perf_counter() - _llm_launch_t0))
-    llm_thread.join(timeout=_llm_wait + 2.0)  # 多等 2s 保险
-    if _bg_llm_error[0] is not None:
-        real_advice = {"strategy": "guided_ruin",
-                      "reasoning": f"LLM failed ({_bg_llm_error[0]})",
-                      "restart_focus": [], "restart_ruin_frac": 0.12}
-    elif _bg_llm_result[0] is not None:
-        real_advice = _bg_llm_result[0]
-        prev_advice = real_advice
-    else:
-        real_advice = {"strategy": "guided_ruin",
-                      "reasoning": "LLM timeout; Bridge fallback",
-                      "restart_focus": [], "restart_ruin_frac": 0.12}
+    _EXPERIENCE[(rows, cols)] = {
+        "theta_embedding": llm_theta.get("theta_raw", _default_theta(P, v)),
+        "gate_w": list(llm_gating.w) if llm_gating is not None else [0.6, 0.7, -0.3, 0.1],
+        "gate_b": float(llm_gating.b) if llm_gating is not None else 0.0,
+        "advice": real_advice,
+    }
 
-    # ── ★ v25.8: 从 LLM advice 构造 theta + gating ──
-    # 之前全丢了! 现在真正传给 tabu!
-    llm_theta = None
-    llm_gating = None
-    try:
-        raw_theta = real_advice.get("strategy_embedding")
-        if raw_theta is not None:
-            llm_theta = _theta_params(_normalize_theta(raw_theta))
-    except Exception:
-        pass
-
-    try:
-        llm_w = real_advice.get("gate_w")
-        llm_b = real_advice.get("gate_b", 0.0)
-        llm_pressure = real_advice.get("pressure_level", 0.0)
-        if llm_w is not None:
-            llm_gating = TabuGating(w=llm_w, b=llm_b)
-            llm_gating.pressure_level = llm_pressure
-            if "mutation_rate" in real_advice:
-                llm_gating.mutation_rate = real_advice["mutation_rate"]
-            if "elite_ratio" in real_advice:
-                llm_gating.elite_ratio = real_advice["elite_ratio"]
-    except Exception:
-        pass
-
-    # ── LLM 真正干活! 用 theta/gating + restart_focus 跑完整 LLM-guided tabu ──
-    real_focus = real_advice.get("restart_focus") or real_advice.get("focus_targets", [])
-    real_frac = real_advice.get("restart_ruin_frac") or real_advice.get("ruin_fraction", 0.12)
-    real_strat = real_advice.get("strategy", "guided_ruin")
-
-    if real_focus:
-        try:
-            real_focus_set = set(int(t) for t in real_focus
-                                 if isinstance(t, (int, float)) and 0 <= int(t) < P.shape[1])
-            grad_top = None
-            try:
-                grad = _compute_surrogate_gradient(best, P, v)
-                grad_top = {}
-                for tgt in real_focus_set:
-                    col_grad = grad[:, tgt]
-                    valid = col_grad[np.isfinite(col_grad)]
-                    if len(valid) > 0:
-                        top_rows = np.argsort(-np.nan_to_num(valid))[:5]
-                        finite_mask = np.isfinite(col_grad)
-                        all_rows = np.arange(P.shape[0])[finite_mask]
-                        grad_top[tgt] = all_rows[top_rows].tolist()
-            except Exception:
-                pass
-            final_start = _llm_guided_restart(best, P, v, rng, real_focus_set, real_frac,
-                                               grad_top_hint=grad_top)
-        except Exception:
-            final_start = _grasp_solution(P, v, rng)
-            final_start_tag = "grasp_fallback"
-        else:
-            final_start_tag = "llm_final"
-    else:
-        final_start = _grasp_solution(P, v, rng)
-        final_start_tag = "grasp_final"
-
-    # ★ 给 LLM-guided tabu 更多时间 (Bridge Loop 已经跑了 2.5s)
-    llm_guided_dl = min(deadline, time.perf_counter() + 2.0)  # 2s 不是 0.5s!
-    final_bridge = _mobius_bridge(last_mobius, real_advice, rows=P.shape[0])
-    final_loc, final_score, final_mobius = _tabu_search(
-        final_start, P, v, llm_guided_dl,
-        theta=llm_theta,      # ★ v25.8: 传 LLM theta!
-        gating=llm_gating,    # ★ v25.8: 传 LLM gating!
-        mobius_action=final_bridge)
-    candidates = _add_candidate(candidates, final_loc, final_score)
-    if final_score > best_score + 1e-12:
-        best, best_score = final_loc, final_score
-
-    rounds.append({"round": r_loop, "phase": "B_llm_final",
-                   "score": round(final_score, 2),
-                   "delta_vs_best": round(final_score - best_score, 2),
-                   "strategy": real_strat, "start_tag": final_start_tag,
-                   "restart_focus": list(real_focus)[:5],
-                   "restart_ruin_frac": round(float(real_frac), 3),
-                   "llm_theta_used": llm_theta is not None,
-                   "llm_gating_used": llm_gating is not None,
-                   "llm_pressure": real_advice.get("pressure_level", 0.0),
-                   "reasoning": real_advice.get("reasoning", "")})
-
-    # ALNS decay at end of Phase B
-    alns.decay(0.85)
-
-    # ★ v24: Phase C/D 全部砍掉! 省时间给 Phase A/B
-    # final_selection: 直接用 best 变量 (v23 修复: candidates max_n=6 会挤掉 Phase A 冠军)
     best_score = _destroyed_value(best, P, v)
-
-    # v25.13: v25 的 LLM 流水线常常 8s 就结束，20s 预算还有余量。
-    # 用剩余时间做最终 tabu 精修，把速度优势保留在 12-15s，同时追回 P2。
-    try:
-        polish_s = float(os.environ.get("PROCESSOR_FINAL_POLISH_S", "0"))
-    except ValueError:
-        polish_s = 0.0
-    polish_s = max(0.0, min(10.0, polish_s))
-    if polish_s > 0 and time.perf_counter() < deadline:
-        polish_deadline = min(deadline, time.perf_counter() + polish_s)
-        polished, polished_score, _ = _tabu_search(
-            best, P, v, polish_deadline, theta=llm_theta, gating=llm_gating)
-        if polished_score > best_score + 1e-12:
-            best, best_score = polished, polished_score
-        rounds.append({"round": len(rounds) + 1, "phase": "final_polish",
-                       "score": round(polished_score, 2),
-                       "delta_vs_best": round(polished_score - best_score, 2),
-                       "polish_s": polish_s})
-
-    rounds.append({"round": len(rounds) + 1, "phase": "final_selection",
-                   "score": round(best_score, 2), "delta_vs_best": 0.0})
+    rounds.append({
+        "round": len(rounds) + 1,
+        "phase": "final_selection",
+        "p1_score": round(p1_score, 2),
+        "pre_llm_score": round(pre_llm_best_score, 2),
+        "score": round(best_score, 2),
+        "delta_vs_p1": round(best_score - p1_score, 3),
+    })
     return best, best_score, rounds
 
 
@@ -3103,15 +3135,26 @@ def process(scene, mode):
         except Exception:
             ctx = None
 
+    scene_key = (
+        getattr(scene, "name", "?"),
+        P.shape,
+        float(P[0, 0]) if P.size > 0 else 0.0,
+        float(v[0]) if v.size > 0 else 0.0,
+    )
+
     if mode == "norethink":
-        # Fast P1 baseline: Hungarian/greedy starts + 0.5s tabu.
+        # Fast P1 baseline: Hungarian + multi-order greedy + marginal-gain coordinate descent.
         result = _baseline_assignment(P, v)
+        _LAST_P1_CACHE["key"] = scene_key
+        _LAST_P1_CACHE["result"] = list(result)
         rounds = None
     else:
-        # rethink budget in seconds; >= 15s enables LLM reflection rounds.
-        budget = float(os.environ.get("PROCESSOR_RETHINK_BUDGET_S", "30"))
-        # ★ v15: 多起点多样化初始化 (5 个真正不同的起点)
-        inits = _diversified_inits(P, v, n=5)
+        # rethink budget in seconds; >= 3s enables LLM reflection rounds.
+        budget = float(os.environ.get("PROCESSOR_RETHINK_BUDGET_S", "15"))
+        if _LAST_P1_CACHE.get("key") == scene_key and isinstance(_LAST_P1_CACHE.get("result"), list):
+            p1_init = list(_LAST_P1_CACHE["result"])
+        else:
+            p1_init = _baseline_assignment(P, v)
 
         client = None
         if os.environ.get("PROCESSOR_FAKE_LLM") == "1":
@@ -3124,11 +3167,11 @@ def process(scene, mode):
                                      reason="llm_client not importable")
                     except Exception:
                         pass
-            elif budget < 15:
+            elif budget < 3.0:
                 if ctx:
                     try:
                         ctx.log.info("llm_disabled", phase="setup",
-                                     reason="budget below 15s")
+                                     reason="budget below 3s")
                     except Exception:
                         pass
             else:
@@ -3139,11 +3182,12 @@ def process(scene, mode):
 
         if client is not None:
             result, _score, rounds = _reflect_loop(
-                P, v, inits, budget, getattr(scene, "name", "?"), client)
+                P, v, p1_init, budget, getattr(scene, "name", "?"), client)
         else:
-            # 无 LLM 时：直接用 Hungarian + tabu (保持稳定)
-            result, _tscore, _ = _tabu_search(inits[0], P, v,
-                                            time.perf_counter() + budget)
+            # 无 LLM 时：从 P1 起点做禁忌 + k-opt 精修 (保持稳定)
+            t_dl = time.perf_counter() + min(budget, 1.5)
+            result, _tscore, _ = _tabu_search(p1_init, P, v, t_dl, early_stop_s=0.15)
+            result, _ = _fast_k_opt_polish(result, P, v, deadline=time.perf_counter() + 0.1)
             rounds = None
 
     if ctx:

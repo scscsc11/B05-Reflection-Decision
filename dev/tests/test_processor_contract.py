@@ -123,6 +123,27 @@ class TestEndToEnd(unittest.TestCase):
                 count += 1
         self.assertEqual(count, len(scenes) * 2)
 
+    def test_formal_processor_p1_p2_contract(self):
+        try:
+            import numpy as np  # noqa: F401
+            from src import processor
+        except ImportError:
+            self.skipTest("numpy not installed in bare stdlib environment")
+        import os
+        from unittest.mock import patch
+
+        s = load_scene_object("scene1_0_50_20")
+        with patch.dict(os.environ, {"PROCESSOR_FAKE_LLM": "1", "PROCESSOR_RETHINK_BUDGET_S": "5"}):
+            r1 = processor.process(s, "norethink")
+            r2 = processor.process(s, "rethink")
+        scene_io.check_result({"results": r1}, s.rows, s.columns)
+        scene_io.check_result({"results": r2}, s.rows, s.columns)
+        P = np.asarray(s.data["P"], dtype=float)
+        v = np.asarray(s.data["v"], dtype=float)
+        p1 = processor._destroyed_value([x - 1 for x in r1], P, v)
+        p2 = processor._destroyed_value([x - 1 for x in r2], P, v)
+        self.assertGreaterEqual(p2 + 1e-9, p1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1,12 +1,16 @@
 """Client for the configured model gateway's JSON chat-completions interface."""
 
+import http.client
 import json
 import math
 import os
+import socket
+import ssl
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from http.client import HTTPException
+from http.client import BadStatusLine, HTTPException, RemoteDisconnected
 from time import monotonic
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -22,6 +26,25 @@ DEFAULT_MAX_OUTPUT_TOKENS = 512
 LAST_USAGE: dict[str, int] = {}
 LAST_FINISH_REASON: str | None = None
 LAST_RAW_CONTENT = ""
+
+_CONN_LOCK = threading.Lock()
+_CONN_POOL: dict[tuple[str, str, int], http.client.HTTPConnection] = {}
+_SSL_CONTEXT: ssl.SSLContext | None = None
+
+
+def _get_ssl_context() -> ssl.SSLContext:
+    global _SSL_CONTEXT
+    if _SSL_CONTEXT is None:
+        _SSL_CONTEXT = ssl.create_default_context()
+    return _SSL_CONTEXT
+
+
+def _close_conn(conn: http.client.HTTPConnection | None) -> None:
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
 class ModelError(RuntimeError):
@@ -155,6 +178,9 @@ class ModelClient:
     def complete(
         self, stage: str, instructions: str, data: dict, schema: dict,
         *, budget: float | None = None,
+        max_output_tokens: int | None = None,
+        enable_thinking: bool | None = None,
+        temperature: float | None = None,
     ) -> dict:
         """Send one request and decode the assistant's JSON object."""
         global LAST_FINISH_REASON, LAST_RAW_CONTENT
@@ -164,6 +190,9 @@ class ModelClient:
             raise ModelError("LLM_MAX_OUTPUT_TOKENS must be a positive integer.") from None
         if max_tokens <= 0:
             raise ModelError("LLM_MAX_OUTPUT_TOKENS must be a positive integer.")
+        if max_output_tokens is not None and max_output_tokens > 0:
+            max_tokens = min(max_tokens, int(max_output_tokens))
+
         payload = {
             "model": self.model,
             "max_tokens": max_tokens,
@@ -171,53 +200,114 @@ class ModelClient:
                 {
                     "role": "system",
                     "content": f"{instructions}\nReturn only JSON matching this schema: "
-                    + json.dumps(schema, ensure_ascii=False),
+                    + json.dumps(schema, ensure_ascii=False, separators=(",", ":")),
                 },
-                {"role": "user", "content": json.dumps(data, ensure_ascii=False)},
+                {"role": "user", "content": json.dumps(data, ensure_ascii=False, separators=(",", ":"))},
             ],
         }
-        thinking = os.environ.get("LLM_ENABLE_THINKING")
-        if thinking is not None:
-            payload["enable_thinking"] = thinking.strip().lower() in ("1", "true", "yes", "on")
+        if temperature is not None:
+            payload["temperature"] = float(temperature)
+
+        if enable_thinking is not None:
+            payload["enable_thinking"] = bool(enable_thinking)
+        else:
+            thinking = os.environ.get("LLM_ENABLE_THINKING")
+            if thinking is not None:
+                payload["enable_thinking"] = thinking.strip().lower() in ("1", "true", "yes", "on")
+            elif stage == "processor_reflection":
+                payload["enable_thinking"] = False
+
         if self.use_json_schema:
             payload["response_format"] = {
                 "type": "json_schema",
                 "json_schema": {"name": stage, "strict": True, "schema": schema},
             }
-        request = Request(
-            self.endpoint, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
-            method="POST",
-        )
+
+        body_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+            "Connection": "keep-alive",
+        }
+
         timeout = self.timeout if budget is None else min(self.timeout, budget)
         if timeout <= 0:
             raise ModelError("Model-call time budget exhausted.")
         deadline = monotonic() + timeout
+
+        parsed = urlsplit(self.endpoint)
+        scheme = parsed.scheme.lower()
+        host = parsed.hostname or ""
+        port = parsed.port or (443 if scheme == "https" else 80)
+        path = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+        pool_key = (scheme, host, port)
+
         raw = bytearray()
+        with _CONN_LOCK:
+            for attempt in range(2):
+                rem = deadline - monotonic()
+                if rem <= 0:
+                    raise ModelError("Model gateway request timed out.")
+                conn = _CONN_POOL.pop(pool_key, None)
+                reused = conn is not None
+                if conn is None:
+                    if scheme == "https":
+                        conn = http.client.HTTPSConnection(host, port, timeout=rem, context=_get_ssl_context())
+                    else:
+                        conn = http.client.HTTPConnection(host, port, timeout=rem)
+                else:
+                    conn.timeout = rem
+                    if getattr(conn, "sock", None) is not None:
+                        try:
+                            conn.sock.settimeout(rem)
+                        except OSError:
+                            _close_conn(conn)
+                            continue
+
+                try:
+                    conn.request("POST", path, body=body_bytes, headers=headers)
+                    response = conn.getresponse()
+                    status = response.status
+                    if not (200 <= status < 300):
+                        retry_hdr = response.getheader("Retry-After")
+                        _close_conn(conn)
+                        delay = retry_delay(retry_hdr) if status in (429, 502, 503, 504) else None
+                        raise ModelError(f"Model gateway returned HTTP {status}.", retry_after=delay)
+
+                    raw.clear()
+                    while True:
+                        chunk = response.read(16_384)
+                        if monotonic() >= deadline:
+                            raise TimeoutError
+                        if not chunk:
+                            break
+                        raw.extend(chunk)
+                        if len(raw) > MAX_RESPONSE_BYTES:
+                            _close_conn(conn)
+                            raise ModelError("Model gateway response exceeded the size limit.")
+
+                    conn_hdr = (response.getheader("Connection") or "").lower()
+                    if "close" in conn_hdr or response.will_close:
+                        _close_conn(conn)
+                    else:
+                        _CONN_POOL[pool_key] = conn
+                    break
+                except ModelError:
+                    raise
+                except (RemoteDisconnected, BrokenPipeError, ConnectionResetError, BadStatusLine):
+                    _close_conn(conn)
+                    if reused and attempt == 0:
+                        continue
+                    raise ModelError("Could not complete the model gateway request.") from None
+                except (TimeoutError, socket.timeout):
+                    _close_conn(conn)
+                    raise ModelError("Model gateway request timed out.") from None
+                except (OSError, HTTPException):
+                    _close_conn(conn)
+                    raise ModelError("Could not complete the model gateway request.") from None
+
         try:
-            with build_opener(RejectRedirects()).open(request, timeout=timeout) as response:
-                while True:
-                    chunk = response.read1(16_384)
-                    if monotonic() >= deadline:
-                        raise TimeoutError
-                    if not chunk:
-                        break
-                    raw.extend(chunk)
-                    if len(raw) > MAX_RESPONSE_BYTES:
-                        raise ModelError("Model gateway response exceeded the size limit.")
             envelope = parse_json(raw)
-        except HTTPError as exc:
-            delay = retry_delay(exc.headers.get("Retry-After")) if exc.code in (429, 502, 503, 504) else None
-            exc.close()
-            raise ModelError(f"Model gateway returned HTTP {exc.code}.", retry_after=delay) from None
-        except URLError as exc:
-            if isinstance(exc.reason, TimeoutError):
-                raise ModelError("Model gateway request timed out.") from None
-            raise ModelError("Could not complete the model gateway request.") from None
-        except TimeoutError:
-            raise ModelError("Model gateway request timed out.") from None
-        except (OSError, HTTPException):
-            raise ModelError("Could not complete the model gateway request.") from None
         except (ValueError, RecursionError):
             raise ModelError("Model gateway response is not valid JSON.") from None
 
