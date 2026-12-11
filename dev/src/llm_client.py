@@ -28,8 +28,18 @@ LAST_FINISH_REASON: str | None = None
 LAST_RAW_CONTENT = ""
 
 _CONN_LOCK = threading.Lock()
-_CONN_POOL: dict[tuple[str, str, int], http.client.HTTPConnection] = {}
+_CONN_POOL: dict[tuple[str, str, int], tuple[http.client.HTTPConnection, float]] = {}
 _SSL_CONTEXT: ssl.SSLContext | None = None
+_CONN_MAX_IDLE_S = 25.0
+
+
+def _set_tcp_nodelay(conn: http.client.HTTPConnection) -> None:
+    sock = getattr(conn, "sock", None)
+    if sock is not None:
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
 
 
 def _get_ssl_context() -> ssl.SSLContext:
@@ -248,7 +258,14 @@ class ModelClient:
                 rem = deadline - monotonic()
                 if rem <= 0:
                     raise ModelError("Model gateway request timed out.")
-                conn = _CONN_POOL.pop(pool_key, None)
+                pooled = _CONN_POOL.pop(pool_key, None)
+                conn = None
+                if pooled is not None:
+                    c_obj, c_ts = pooled
+                    if monotonic() - c_ts <= _CONN_MAX_IDLE_S:
+                        conn = c_obj
+                    else:
+                        _close_conn(c_obj)
                 reused = conn is not None
                 if conn is None:
                     if scheme == "https":
@@ -260,11 +277,15 @@ class ModelClient:
                     if getattr(conn, "sock", None) is not None:
                         try:
                             conn.sock.settimeout(rem)
+                            _set_tcp_nodelay(conn)
                         except OSError:
                             _close_conn(conn)
                             continue
 
                 try:
+                    if getattr(conn, "sock", None) is None:
+                        conn.connect()
+                        _set_tcp_nodelay(conn)
                     conn.request("POST", path, body=body_bytes, headers=headers)
                     response = conn.getresponse()
                     status = response.status
@@ -290,7 +311,7 @@ class ModelClient:
                     if "close" in conn_hdr or response.will_close:
                         _close_conn(conn)
                     else:
-                        _CONN_POOL[pool_key] = conn
+                        _CONN_POOL[pool_key] = (conn, monotonic())
                     break
                 except ModelError:
                     raise
