@@ -1,13 +1,22 @@
 {
-  "_comment": "B05 团队自主红蓝场景第一版。合成脱敏数据，不含真实装备参数；需队长确认后才能作为最终方案包。",
+  "_comment": "场景材料清单（整合自 ug2 交付并同步至 v1.5 定稿）。第一部分为团队自主红蓝场景（知行智策队 v1.5 正式方案包定稿）；第二部分为冻结民用实验数据。所有 path 相对仓库根目录，运行检查脚本时用 --root .。",
   "team": "知行智策队",
   "team_id": "T001624",
-  "version": "v1.0-draft",
+  "version": "v1.5-final",
+  "report_refs": [
+    "docs/scenario/SCENARIO_DESIGN.md",
+    "docs/integration/V15_OPTIMIZATION_20261211.md",
+    "docs/experiments/support_tickets_v1/README.md",
+    "docs/experiments/request_guard_v1/README.md"
+  ],
   "entries": [
     {
       "path": "data/team_scenario/team_scene_0_50_20.json",
       "scenario_id": "B05-TEAM-20",
       "title": "近岸低空蜂群拦截基线场景",
+      "purpose": "团队自研合成场景：50 红方对 20 蓝方基线拦截",
+      "report_section": "第3章 自主场景 / 第5章 实验设置",
+      "version_date": "2026-12-11",
       "rows": 50,
       "columns": 20,
       "p_min": 0.0553,
@@ -15,12 +24,23 @@
       "v_min": 25.3,
       "v_max": 88.01,
       "sha256": "6ffe46db760e5bdead3b203d9f44f9b588a592ecbd7d58763234515439fee9ad",
-      "status": "草稿（团队自研合成场景）"
+      "status": "已确认（v1.5 正式方案包定稿）",
+      "checks": {
+        "json": true,
+        "required_fields": ["scenario_id", "title", "rows", "columns", "P", "v"],
+        "field_types": {"scenario_id": "string", "title": "string", "rows": "integer", "columns": "integer", "P": "array", "v": "array"},
+        "matrix_fields": ["P"],
+        "vector_fields": ["v"],
+        "finite_numbers": true
+      }
     },
     {
       "path": "data/team_scenario/team_scene_1_40_30.json",
       "scenario_id": "B05-TEAM-30",
       "title": "干扰与增援条件下的动态场景",
+      "purpose": "团队自研合成场景：干扰与增援动态场景",
+      "report_section": "第3章 自主场景 / 第5章 实验设置",
+      "version_date": "2026-12-11",
       "rows": 40,
       "columns": 30,
       "p_min": 0.02,
@@ -28,7 +48,115 @@
       "v_min": 25.06,
       "v_max": 92.28,
       "sha256": "f2d527fcea72ace5badc5beb320c9ac2cd74982756f41d9b9f23acc34d5d2496",
-      "status": "草稿（团队自研合成场景）"
+      "status": "已确认（v1.5 正式方案包定稿）",
+      "checks": {
+        "json": true,
+        "required_fields": ["scenario_id", "title", "rows", "columns", "P", "v"],
+        "field_types": {"scenario_id": "string", "title": "string", "rows": "integer", "columns": "integer", "P": "array", "v": "array"},
+        "matrix_fields": ["P"],
+        "vector_fields": ["v"],
+        "finite_numbers": true
+      }
+    },
+    {
+      "path": "docs/experiments/support_tickets_v1/seed_input/benchmark.json",
+      "purpose": "民用工单种子输入（8 例），用于构建知识种子",
+      "report_section": "第3章 数据划分 / 第5章 实验设置",
+      "version_date": "2026-11-23",
+      "status": "已确认",
+      "checks": {
+        "json": true,
+        "required_fields": ["domain", "labels", "cases", "cases.0.id", "cases.0.topic", "cases.0.text"],
+        "field_types": {"domain": "string", "labels": "object", "cases": "array", "cases.0.features": "array"},
+        "finite_numbers": true
+      }
+    },
+    {
+      "path": "docs/experiments/support_tickets_v1/seed_input/answers.json",
+      "purpose": "种子案例编号到类别的映射（8 条）",
+      "report_section": "第3章 数据划分",
+      "version_date": "2026-11-23",
+      "status": "已确认",
+      "checks": {"json": true, "required_fields": ["r2-1b871f313273"], "finite_numbers": true}
+    },
+    {
+      "path": "docs/experiments/support_tickets_v1/heldout_input/benchmark.json",
+      "purpose": "民用工单留出输入（24 例，四类各 6）",
+      "report_section": "第3章 数据划分 / 第5章 实验设置",
+      "version_date": "2026-11-23",
+      "status": "已确认",
+      "checks": {
+        "json": true,
+        "required_fields": ["domain", "labels", "cases"],
+        "field_types": {"domain": "string", "labels": "object", "cases": "array"},
+        "finite_numbers": true
+      }
+    },
+    {
+      "path": "docs/experiments/support_tickets_v1/offline/answers.json",
+      "purpose": "留出案例参考标签（24 条），离线评分只读",
+      "report_section": "第5章 离线评分",
+      "version_date": "2026-11-23",
+      "status": "已确认",
+      "checks": {"json": true, "required_fields": ["r2-13e86ddef3c2"], "finite_numbers": true}
+    },
+    {
+      "path": "docs/experiments/support_tickets_v1/offline/label_rationales.json",
+      "purpose": "留出案例标签依据，供资料复核",
+      "report_section": "第3章 标签依据",
+      "version_date": "2026-11-23",
+      "status": "已确认",
+      "checks": {"json": true, "finite_numbers": true}
+    },
+    {
+      "path": "docs/experiments/request_guard_v1/seed_input/benchmark.json",
+      "purpose": "主诉对照种子输入（5 例）",
+      "report_section": "第5章 条件复核对照",
+      "version_date": "2026-11-23",
+      "status": "已确认",
+      "checks": {
+        "json": true,
+        "required_fields": ["domain", "labels", "cases", "cases.0.id", "cases.0.topic", "cases.0.text"],
+        "field_types": {"domain": "string", "labels": "object", "cases": "array", "cases.0.features": "array"},
+        "finite_numbers": true
+      }
+    },
+    {
+      "path": "docs/experiments/request_guard_v1/seed_input/answers.json",
+      "purpose": "主诉对照种子标签（5 条）",
+      "report_section": "第5章 条件复核对照",
+      "version_date": "2026-11-23",
+      "status": "已确认",
+      "checks": {"json": true, "required_fields": ["req-s01"], "finite_numbers": true}
+    },
+    {
+      "path": "docs/experiments/request_guard_v1/heldout_input/benchmark.json",
+      "purpose": "主诉对照留出输入（7 例）",
+      "report_section": "第5章 条件复核对照",
+      "version_date": "2026-11-23",
+      "status": "已确认",
+      "checks": {
+        "json": true,
+        "required_fields": ["domain", "labels", "cases"],
+        "field_types": {"domain": "string", "labels": "object", "cases": "array"},
+        "finite_numbers": true
+      }
+    },
+    {
+      "path": "docs/experiments/request_guard_v1/offline/answers.json",
+      "purpose": "主诉对照留出参考答案（7 条）",
+      "report_section": "第5章 条件复核对照",
+      "version_date": "2026-11-23",
+      "status": "已确认",
+      "checks": {"json": true, "required_fields": ["req-h01"], "finite_numbers": true}
+    },
+    {
+      "path": "docs/experiments/request_guard_v1/offline/scenarios.json",
+      "purpose": "主诉对照参考场景，供条件复核读取",
+      "report_section": "第5章 条件复核对照",
+      "version_date": "2026-11-23",
+      "status": "已确认",
+      "checks": {"json": true, "finite_numbers": true}
     }
   ]
 }

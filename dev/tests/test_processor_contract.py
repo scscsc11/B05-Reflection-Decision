@@ -144,6 +144,36 @@ class TestEndToEnd(unittest.TestCase):
         p2 = processor._destroyed_value([x - 1 for x in r2], P, v)
         self.assertGreaterEqual(p2 + 1e-9, p1)
 
+    def test_v15_concave_relaxation_dual_bound(self):
+        try:
+            import numpy as np
+            from src import processor
+        except ImportError:
+            self.skipTest("numpy not installed in bare stdlib environment")
+        s = load_scene_object("scene1_0_50_20")
+        P = np.asarray(s.data["P"], dtype=float)
+        v = np.asarray(s.data["v"], dtype=float)
+        p1_sol = processor._baseline_assignment(P, v)
+        p1_val = processor._destroyed_value(p1_sol, P, v)
+        _, y_star, W, phi_star, ub_star = processor._frank_wolfe_relaxation(P, v, p1_sol, max_iter=30)
+        self.assertGreaterEqual(ub_star + 1e-6, phi_star)
+        self.assertGreaterEqual(ub_star + 1e-6, p1_val)
+        summary = processor._dual_deficit_summary(p1_sol, P, v, W, y_star, ub_star, top_k=5)
+        self.assertEqual(len(summary["def"]), 5)
+        self.assertGreaterEqual(summary["gap"], 0.0)
+
+    def test_v15_micro_protocol_normalization(self):
+        try:
+            from src import processor
+        except ImportError:
+            self.skipTest("numpy not installed in bare stdlib environment")
+        norm = processor._normalize_llm_advice({"s": "k", "f": [1, 3], "r": 0.08, "t": 12, "p": -0.4}, [0], True)
+        self.assertEqual(norm["strategy"], "keep_current")
+        self.assertEqual(norm["focus_targets"], [1, 3])
+        self.assertAlmostEqual(norm["ruin_fraction"], 0.08)
+        self.assertEqual(norm["tenure"], 12)
+        self.assertAlmostEqual(norm["pressure_level"], -0.4)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -20,7 +20,7 @@ WORKDIR /app/program/solution
 # 数据挂载点
 ENV DATA_ROOT=/input
 
-# Score profile: fast real-LLM reflection with thinking disabled and keep-alive connection reuse.
+# Score profile (v1.5): concave-relaxation dual-guided fast real-LLM reflection.
 ENV LLM_ENABLE_THINKING=0
 ENV PROCESSOR_RETHINK_BUDGET_S=15
 ENV PROCESSOR_MAX_REFLECTION_ROUNDS=2

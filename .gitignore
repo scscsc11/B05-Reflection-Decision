@@ -31,19 +31,7 @@ id_ed25519
 *.sqlite3-*
 logs/
 output/
-/tmp/*_trial/
-/tmp/blind_*/
-/tmp/guarded_*/
-/tmp/knowledge_applicability_*/
-/tmp/submission_preflight_*/
-/tmp/integration_processor_*/
-/tmp/baseline_round*/
-/tmp/docker_round*/
-/tmp/io_round*/
-/tmp/reflective_v*/
-/tmp/smoke_output/
-/tmp/v01/
-/tmp/pdf_pages_*.png
+/tmp/
 
 # 官方原件、自测数据和本地快照
 /reference/

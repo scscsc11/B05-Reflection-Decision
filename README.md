@@ -1,85 +1,51 @@
 # B05 反思式决策
 
-本项目维护通用反思、版本化经验库、离线对照实验和赛题软件接口。现有民用工单基准用于验证初判、复核、经验筛选和评分流程。
+本项目为“中国电科网信杯 B05 反思式决策”反无人机集群武器—目标分配（WTA）参赛仓库（队伍：**知行智策队**，编号 `T001624`），维护核心求解与反思引擎、模型客户端、测试套件、团队自主场景与交付验收文档。
 
-## 当前进度
+## 当前进度（v1.5 主线基线）
 
-- 官方格式的 JSON 输入校验、双目录写入及 Docker 入口已有夹具验证记录。
-- 民用工单已在脚本化 HTTP 网关下跑通反思和盲测。盲测将留出答案保存在推理输入之外，供结束后的离线评分使用。
-- 真实模型联调、正式赛题专用实现和官方评测仍待完成。`dev/src/processor.py` 与 `dev/src/processor_runtime.py` 是任务书中的待开发文件。
+- **最新主线成果**：`v1.5` 对偶凹松弛 + 非思考微协议异步反思版本（详见 [V15_OPTIMIZATION_20261211.md](docs/integration/V15_OPTIMIZATION_20261211.md)）。
+  - 真实 Qwen3.8-27B 官方 10 自测场景：**10/10** 正常 `stop`、**10/10** `P2 > P1`，`P1 = 53,662.7 → P2 = 54,222.2`（达严格凹松弛上界 `U* = 54,811.9` 的 **98.9%**，均毁伤率 **87.11%**），全量耗时 **11.4–15.4 s**（500×200 基线 `scene2_0` 仅 `1.17 s`）。
+  - 离线 fake 10 场景：`P1 = 53,632.4 → P2 = 54,235.9`，总耗时 **5.9 s**。
+  - 质量与合规：**79/79** 单元与契约测试通过、**6/6** 极端隐藏压力场景通过、`check_submission.py` 全检 0 问题。
+- **场景与证据治理**：两份团队自主场景已定稿并通过 103 项格式与维度一致性校验（见 [SCENARIO_PACKAGE_CHECK.md](docs/scenario/SCENARIO_PACKAGE_CHECK.md) 与 [EVIDENCE_INDEX.md](docs/experiments/EVIDENCE_INDEX.md)）。
+- **跨平台换行符保护**：仓库根目录已通过 `.gitattributes` 统一锁定脚本与 JSON 为 LF，避免 Windows `core.autocrlf=true` 导致校验误报或容器脚本异常。
 
 ## 目录结构
 
 | 路径 | 内容 |
 | --- | --- |
-| [dev/src/](dev/src/) | `main.py` 入口、`scene_io.py` JSON 读写、`llm_client.py` 模型通信、`reflection.py` 反思、`experience_store.py` 知识库、`score_benchmark.py` 离线评分 |
-| [dev/tests/](dev/tests/) | 接口、调度与知识库测试，模拟网关，盲测运行器和提交结构检查 |
-| [dev/Dockerfile](dev/Dockerfile) · [dev/run.sh](dev/run.sh) | 镜像构建及容器入口 |
-| [data/support_tickets/](data/support_tickets/) | 民用工单样例和参考标签 |
-| [docs/team/](docs/team/) · [docs/operations/](docs/operations/) | V1.3 团队任务书和本地操作说明 |
+| [dev/src/](dev/src/) | `main.py` 入口、`processor.py` 凹松弛与反思求解核心、`llm_client.py` 持久连接非思考客户端、`scene_io.py` 原子流式读写、`reflection.py`、`experience_store.py` |
+| [dev/tests/](dev/tests/) | 79 项单元/契约/接口测试、模拟网关、提交结构检查（`check_submission.py`）、场景一致性检查（`check_scenario_package.py`）与实验证据汇总（`export_experiment_summary.py`） |
+| [dev/Dockerfile](dev/Dockerfile) · [dev/run.sh](dev/run.sh) | 容器镜像构建及运行入口（`python:3.11-slim`） |
+| [data/team_scenario/](data/team_scenario/) | 团队自研 2 份红蓝对抗场景 JSON 及 `manifest.json` |
+| [docs/integration/](docs/integration/) | 各版本实测对比、复现说明（[TEAM_REPRODUCE.md](docs/integration/TEAM_REPRODUCE.md)）与最新 [V15_OPTIMIZATION_20261211.md](docs/integration/V15_OPTIMIZATION_20261211.md) |
+| [docs/submission/](docs/submission/) | 交付包构建脚本（`build_submission.py`）与最新交付摘要 |
+| [docs/scenario/](docs/scenario/) · [docs/experiments/](docs/experiments/) | 场景设计、103 项一致性检查报告与实验证据追溯索引 |
 
-## 环境与启动
+## 环境与快速验证
 
-使用 Python 3.11 或 3.12。已有 Windows 10 + WSL2 Ubuntu 24.04 与 Docker Engine 的运行记录。[Dockerfile](dev/Dockerfile) 使用 `python:3.11-slim`。当前 Python 依赖文件只包含注释。
-
-从克隆后的仓库根目录进入 `dev/` 构建镜像。
+建议使用 Python 3.11/3.12（依赖见 `dev/requirements.txt`：`numpy`、`scipy`），官方自测数据按 [SELFTEST_DATA_SETUP.md](docs/operations/SELFTEST_DATA_SETUP.md) 置于本地 `data/selftest/`（不入库）。
 
 ```bash
+# 1. 全量单元测试与契约回归（预期 79/79 OK）
 cd dev
-docker build -t b05-dev:local .
+python3 -B -m unittest discover -s tests -q
+
+# 2. 离线 fake 10 场景基准（无需联网与密钥）
+DATA_ROOT=../data/selftest PROCESSOR_FAKE_LLM=1 \
+  python3 -B src/main.py --task all --test --out-dir ../tmp/v15_fake
+
+# 3. 场景包一致性校验（仓库根目录执行，预期 103 PASS / 0 FAIL）
+cd ..
+python3 dev/tests/check_scenario_package.py \
+  --root . --manifest data/team_scenario/manifest.json
 ```
 
-获准取得自测数据后，从 `dev/` 做一次本地输入校验。
+容器构建与队友迭代流程详见 [TEAM_REPRODUCE.md](docs/integration/TEAM_REPRODUCE.md)。
 
-```bash
-DATA_ROOT="$(realpath ../data/selftest)" python3 -B -m src.main --task all --test --validate-only
-```
+## 协作流程与合规红线
 
-`--validate-only` 只解析和校验输入。`--fixture` 生成固定值结果以验证接口。容器的输入挂载、输出目录和测试命令见[官方自测数据配置](docs/operations/SELFTEST_DATA_SETUP.md)。
-
-## 运行现有测试
-
-以下两组测试使用本地夹具或临时 SQLite 库，从 `dev/` 执行。
-
-```bash
-python3 -B -m unittest discover -s tests -p 'test_knowledge.py' -v
-python3 -B -m unittest discover -s tests -p 'test_runner.py' -v
-```
-
-完整的 `test_io.py` 还依赖 10 个官方自测 JSON。公开仓库提供民用工单，通过[自测说明](docs/operations/SELFTEST_DATA_SETUP.md)配置获准的官方数据后可运行全套测试。
-
-## 五人团队分工
-
-以 [V1.3 团队总任务书](docs/team/00_B05团队总任务书.md)和各个人任务书中的文件所有权与协作边界为准。
-
-| 成员 | 职责 | 开发分支 |
-| --- | --- | --- |
-| [研究生 A（队长）](docs/team/01_研究生A_队长个人任务书.md) | 反思、知识、实验评价和系统集成 | `task/gradA-reflection-integration` |
-| [研究生 B](docs/team/02_研究生B_大模型与处理器个人任务书.md) | 真实大模型接入与处理器核心模块 | `task/gradB-llm-processor` |
-| [本科生一](docs/team/03_本科生一_处理器测试个人任务书.md) | 处理器运行支撑、接口测试和回归 | `task/ug1-processor-support` |
-| [本科生二](docs/team/04_本科生二_场景与实验个人任务书.md) | 场景材料、一致性核对和实验证据整理 | `task/ug2-scenario-evidence` |
-| [本科生三](docs/team/05_本科生三_Docker与提交个人任务书.md) | Docker 运行说明、提交结构和候选版本容器检查 | `task/ug3-docker-submission` |
-
-`main` 由队长维护为稳定集成分支。成员在各自的开发分支提交，使用 Pull Request 请队长复核和合并。具体命令、提交记录与冲突处理见 [CONTRIBUTING.md](CONTRIBUTING.md)。
-
-## 真实模型 API 配置
-
-在授权网关的运行环境中注入以下变量，启动测试的进程需要能读取它们。
-
-| 环境变量 | 用途 |
-| --- | --- |
-| `LLM_BASE_URL` | 官方授权的网关基础地址。客户端自动追加 `/chat/completions` |
-| `LLM_API_KEY` | 该环境提供的调用令牌 |
-| `LLM_MODEL` | 该环境指定的模型名 |
-
-授权网关确认支持 JSON Schema 时，可设 `LLM_USE_JSON_SCHEMA=1`。`LLM_TIMEOUT_SECONDS` 可设置单次请求超时。凭据由授权环境注入，日志和提交中只保留非敏感验证信息。
-
-授权环境能够从 Docker 访问网关时，可从 `dev/` 使用已构建镜像运行民用工单对照。
-
-```bash
-b05_run_dir="$(mktemp -d)"
-python3 -B -m tests.run_blind_trial --image b05-dev:local \
-  --seed-id ticket-01 --include-guarded --out-dir "$b05_run_dir"
-```
-
-脚本以种子案例建立知识库，再运行留出案例，最终写出 `offline_score.json`。实时运行需要模型额度。若使用本地测试网关，须显式加 `--simulated-gateway` 并在报告中标记该结果。
+- `main` 为 PR 保护分支，**禁止直推 `main`**；成员从最新 `main`（或 `feat/v1.5-dual-relaxation`）切出个人分支开发，完成后提 PR 由队长评估，最终官网提交包由队长统一验收构建。
+- **模型配置与密钥**：`LLM_BASE_URL`、`LLM_MODEL`、`LLM_API_KEY` 仅通过运行时环境变量注入，严禁写入代码、镜像或提交到仓库。
+- **赛题合规红线**：逐场景串行真实调用模型、单场景完结立即原子落盘、1-based 整数输出、严禁多场景合并单次 LLM 调用或跨场景预取。

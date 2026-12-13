@@ -1,28 +1,27 @@
 # B05 官网提交包工作区
 
-队伍：**知行智策队**（编号 T001624）  
-版本：`v1.2`（速度版，最终提交候选）  
-官方更新：[附件5 评分/数据说明](../integration/OFFICIAL_UPDATE_20261202.md)
+队伍：**知行智策队**（编号 `T001624`，`workId: 890`）  
+当前最新候选版本：**`v1.5`**（2026-12-11 定稿验收，对应核心提交 `314e65a`）  
+技术细节：[V15_OPTIMIZATION_20261211.md](../integration/V15_OPTIMIZATION_20261211.md) · 官方更新：[OFFICIAL_UPDATE_20261202.md](../integration/OFFICIAL_UPDATE_20261202.md)
 
-## 当前状态
+## 当前状态（v1.5 候选交付包）
 
-已提交版本、本地验收包和可用于方案及答辩的运行证据见 [通用框架与验收证据](ENGINEERING_ACCEPTANCE_20261202.md)。
+**1. 可运行代码包：`知行智策队_代码_v1.5.zip`（77,772 B）**
 
-**代码包：v1.3 已就绪（平衡版）**
+- MD5：`b6a6433707d0a5a71a266c917d71b003`
+- SHA-256：`5e73f35f7f62809ea0c1cabe5ed95e1f649af6f037237a4eaefc414b1f508469`
+- 验收：`check_submission.py` 0 问题；79/79 单元与契约测试通过；6/6 极端压力测试通过；真实 Qwen3.8-27B 10 场景 `P2 = 54,222.2`、总耗时 `11.4–15.4 s`；20 份 1-based 输出流式原子落盘、全 LF 换行、零硬编码密钥。
 
-- `tmp/integration_processor_20261202_1027/submission_final_v13/知行智策队_代码_v1.3.zip`
-- SHA-256：`92bbdb5288ec4b1d8ea7fbe1c05a0894a2813b3fe432a4206fbe269a390b81e2`
-- `check_code`：0 个问题
-- v1.1 保留回滚：`submission_final_v11/知行智策队_代码_v1.1.zip`，SHA-256 `13207ced...`
+**2. 技术方案包：`知行智策队_方案.zip`（4,921,199 B，POSIX `/` 路径）**
 
-**技术方案：v1.2 最终版已生成**
+- MD5：`59358b1811dafdae5b0a2abd5a117f6e`
+- SHA-256：`9e523fb152708f69447c88c6c42b078e94b5392b0d8ccbedd81de3a78b8a2882`
+- 内含：`知行智策队_Scene/`（2 份定稿团队场景 JSON）、`知行智策队_红蓝对抗场景描述.pdf`（12 页）、`知行智策队_反思式决策解决方案.pdf`（17 页）、`知行智策队_答辩汇报片.pptx`（12 页）。
 
-- `tmp/integration_processor_20261202_1027/submission_final_v13_docs/知行智策队_方案.zip`
-- SHA-256：`4415202f170b5c9513eb7c6854209688e518d017f4b53a4a0be28ca07cfd4687`
-- `check_materials`：通过
-- 内含：2 份团队场景 JSON、场景描述 PDF、解决方案 PDF、答辩 PPTX
+**3. 历史版本留档（只读勿覆盖）**
 
-注意：附件5 明确 8 个变化用例仅作参考，最终重点为 20×50 / 200×500 两个基线用例；10 场景全量数据用于鲁棒性验收。
+- `v1.4`（2026-12-10 候选，`2ffe044`）、`v1.3`（SHA-256 `92bbdb52...`）、`v1.2`（SHA-256 `c5cc9366...`）、`v1.1`（SHA-256 `13207ced...`）。
+- 注：历史验收证据另见 [ENGINEERING_ACCEPTANCE_20261202.md](ENGINEERING_ACCEPTANCE_20261202.md) 与 [EVIDENCE_INDEX.md](../experiments/EVIDENCE_INDEX.md)。
 
 ## 构建命令
 
@@ -30,10 +29,9 @@
 
 ```bash
 python3 docs/submission/build_submission.py \
-  --team-name "正式队名" \
-  --version "v1.0" \
+  --team-name "知行智策队" \
+  --version "v1.5" \
   --materials-dir /path/to/materials \
-  --intro /path/to/成果简介.docx \
   --out-dir submission
 ```
 
@@ -49,16 +47,11 @@ materials/
     └── <队名>_答辩汇报片.pptx
 ```
 
-脚本会生成：
-
-- `<队名>_代码_<版本号>.zip`
-- `<队名>_方案.zip`
-
-并调用 `dev/tests/check_submission.py` 检查代码包和方案包；有缺项会返回非零并打印原因。
+脚本会生成 `<队名>_代码_<版本号>.zip` 与 `<队名>_方案.zip`，并调用 `dev/tests/check_submission.py` 检查；有缺项会返回非零并打印原因。
 
 ## 提交前红线
 
-- 代码包不能包含 `tests/`、`tmp/`、`.env`、`.env.local`、自测数据。
-- 模型地址、模型名、密钥只能运行时注入，不写入镜像或代码。
-- 方案包中的 PDF/场景 JSON 必须与最终报告版本一致。
-- 官网提交由队长确认；提交前记录候选提交号、包 SHA-256 和检查输出。
+- 代码包只包含 `Dockerfile`、`run.sh`、`requirements.txt`、`src/`，严禁包含 `tests/`、`tmp/`、`.env`、`.env.local`、自测数据。
+- 模型地址、模型名、密钥只能运行时环境变量注入，不写入镜像或代码。
+- 方案包中的 PDF/场景 JSON 必须与最终定稿一致。
+- 官网提交由队长统一确认并留存 SHA-256 与验收输出。
