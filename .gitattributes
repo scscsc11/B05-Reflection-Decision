@@ -1,0 +1,19 @@
+# 统一文本换行符为 LF，防止 Windows core.autocrlf=true 导致脚本在容器内失效或 JSON SHA-256 校验误报
+* text=auto eol=lf
+*.sh text eol=lf
+Dockerfile text eol=lf
+*.py text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.txt text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+
+# 二进制产物保持原样
+*.zip binary
+*.pdf binary
+*.docx binary
+*.pptx binary
+*.png binary
+*.jpg binary
+*.bundle binary
