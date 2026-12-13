@@ -1373,6 +1373,32 @@ def _ub_gap(result, P, v):
         return None, None, None
 
 
+def _waterfill_focus(P, v, frac=0.4):
+    """★ v53 赛题结构引导 — Hungarian 解线性指派, 但毁伤 survival 乘积边际递减 (非线性),
+    水填充离散松弛给出结构正确的火力配额: 逐发把武器分给当前边际增益最大的目标
+    (survival 递减自动把火力从饱和目标分流到未饱和目标), 高配额列作为 focus_cols
+    引导 tabu 迭代聚焦结构正确的方向。零风险: focus 只影响部分迭代 (it%5),
+    且 Stage1 收缩已剪掉死列 — focus 在活列中选。"""
+    try:
+        _P = np.asarray(P, dtype=np.float64)
+        _v = np.asarray(v, dtype=np.float64)
+        rows, cols = _P.shape
+        strength = _v * _P.mean(axis=0)
+        surv = np.ones(cols, dtype=np.float64)
+        counts = np.zeros(cols, dtype=np.float64)
+        for _ in range(rows):
+            gains = strength * surv
+            j = int(np.argmax(gains))
+            counts[j] += 1.0
+            surv[j] *= (1.0 - _P[:, j].mean())
+        k = max(3, int(cols * frac))
+        order = np.argsort(-(counts * strength))
+        focus = [int(c) for c in order[:k] if counts[c] > 0]
+        return focus if focus else None
+    except Exception:
+        return None
+
+
 def _baseline_assignment(P, v, seconds=None, hun=None):
     """Fast deterministic baseline: Hungarian + multi-order greedy + short tabu.
 
@@ -4767,6 +4793,10 @@ def process(scene, mode):
             except Exception:
                 _warm_note = ""
 
+        # ★ v53 水填充火力配额 → focus 引导 (结构正确的搜索方向)
+        _wf_cols = _waterfill_focus(P, v)
+        _wf_rows = list(range(P.shape[0])) if _wf_cols else None
+
         # ★ v44 关键改动: 先跑 tabu! 不等 LLM!
         # prefetch 命中 → LLM 已跑完 + 共享 gating 被热插拔完 → tabu 直接用真实门控 → 0ms wait
         # fallback      → executor 同时跑 LLM, 主线程 tabu 用启发式初始 gating → 80ms
@@ -4777,6 +4807,7 @@ def process(scene, mode):
         result, _tscore, _ = _tabu_search(
             mg_result, P, v, _tabu1_dl,
             gating=_live_gating,  # ★ 共享 gating! 如果 executor 线程热插拔了, 每步 tabu 都能读到新值
+            focus_rows=_wf_rows, focus_cols=_wf_cols,
             stall_limit=200,
         )
         _tabu1_elapsed = time.perf_counter() - _tabu1_dl
@@ -4792,6 +4823,7 @@ def process(scene, mode):
                 result, _tscore, _ = _tabu_search(
                     result, P, v, time.perf_counter() + 0.04,
                     gating=_live_gating, stall_limit=50,
+                    focus_rows=_wf_rows, focus_cols=_wf_cols,
                 )
             _bh = _consume_batch(_bn)
             if _bh is not None:
@@ -4809,6 +4841,7 @@ def process(scene, mode):
                 result2, _tscore2, _ = _tabu_search(
                     result, P, v, time.perf_counter() + 0.08,
                     gating=_live_gating, stall_limit=200,
+                    focus_rows=_wf_rows, focus_cols=_wf_cols,
                 )
                 if _tscore2 > _tscore + 1e-9:
                     result, _tscore = result2, _tscore2
