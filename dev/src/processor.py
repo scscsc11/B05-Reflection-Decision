@@ -436,7 +436,6 @@ def _baseline_assignment(P, v, seconds=None):
         list(range(rows)),
         list(np.argsort(-(P * v).max(axis=1))),
         list(np.argsort(-(P * v).sum(axis=1))),
-        list(reversed(range(rows))),
     ]
     for order in orders:
         survival = np.ones(cols, dtype=np.float64)
@@ -448,7 +447,7 @@ def _baseline_assignment(P, v, seconds=None):
             survival[j] *= 1.0 - P[i, j]
         candidates.append(result)
     best = max(candidates, key=lambda res: _destroyed_value(res, P, v))
-    best, _ = _fast_k_opt_polish(best, P, v, max_rounds=2, do_3opt=False)
+    best, _ = _fast_k_opt_polish(best, P, v, max_rounds=1, do_3opt=False)
     if seconds is None:
         try:
             seconds = float(os.environ.get("PROCESSOR_NORETHINK_SEARCH_SECONDS", "0.0"))
@@ -2013,17 +2012,12 @@ def _ils(P, v, init, time_budget, seed=20261201):
 
 _ADVICE_MICRO_SCHEMA = {
     "s": "g|r|k",
-    "f": [0],
-    "r": 0.12,
-    "t": 14,
-    "p": 0.0,
+    "f": [0, 1],
 }
 
 _REFLECT_MICRO_INSTRUCTIONS = (
-    "WTA凹松弛对偶反思控制器。输入:N,M,毁伤率dr,对偶间隙gap,对偶缺口top目标def([id,缺口,攻击数]),先验kb。"
-    "严禁换行与Markdown,仅输出单行JSON:"
-    "s(gap<0.005或dr>0.93选k,否则g=guided_ruin或r=grasp_restart),"
-    "f(从def选3~4个高缺口目标id),r(破坏比0.06~0.20),t(禁忌6~20),p(演化压力-1~1)。"
+    "WTA对偶反思。输dr,g(对偶间隙),d(高缺口目标id)。"
+    "严禁换行与Markdown,仅输出1行JSON:s(g<0.005或dr>0.93选k否则g或r),f(从d选2~3个id)。"
 )
 
 _STRATEGY_SHORT_MAP = {
@@ -2039,13 +2033,13 @@ _STRATEGY_SHORT_MAP = {
 
 
 def _normalize_llm_advice(raw_adv, fallback_focus, is_small):
-    """Normalize either compact micro-JSON {s,f,r,t,p} or full-schema JSON into canonical fields."""
+    """Normalize either ultra-compact micro-JSON {s,f} / {s,f,r,t,p} or full-schema JSON into canonical fields."""
     if not isinstance(raw_adv, dict):
         return {
             "strategy": "guided_ruin",
             "focus_targets": list(fallback_focus),
             "ruin_fraction": 0.10 if is_small else 0.12,
-            "tenure": 10 if is_small else 15,
+            "tenure": 10 if is_small else 14,
             "pressure_level": 0.1,
             "reasoning": "fallback",
         }
@@ -2054,29 +2048,40 @@ def _normalize_llm_advice(raw_adv, fallback_focus, is_small):
     focus = raw_adv.get("restart_focus") or raw_adv.get("focus_targets") or raw_adv.get("f") or list(fallback_focus)
     if not isinstance(focus, (list, tuple)):
         focus = list(fallback_focus)
+    default_ruin = (
+        (0.07 if is_small else 0.08) if strategy == "keep_current"
+        else (0.14 if is_small else 0.16) if strategy == "grasp_restart"
+        else (0.10 if is_small else 0.12)
+    )
+    default_tenure = (
+        (7 if is_small else 10) if strategy == "keep_current"
+        else (12 if is_small else 16) if strategy == "grasp_restart"
+        else (10 if is_small else 14)
+    )
+    default_pres = -0.35 if strategy == "keep_current" else (0.50 if strategy == "grasp_restart" else 0.20)
     ruin = raw_adv.get("restart_ruin_frac")
     if ruin is None:
         ruin = raw_adv.get("ruin_fraction")
     if ruin is None:
-        ruin = raw_adv.get("r", 0.10 if is_small else 0.12)
+        ruin = raw_adv.get("r", default_ruin)
     try:
         ruin_f = float(np.clip(float(ruin), 0.05, 0.25))
     except (TypeError, ValueError):
-        ruin_f = 0.10 if is_small else 0.12
+        ruin_f = default_ruin
     tenure_raw = raw_adv.get("tenure")
     if tenure_raw is None:
-        tenure_raw = raw_adv.get("t", 10 if is_small else 15)
+        tenure_raw = raw_adv.get("t", default_tenure)
     try:
         tenure_i = int(np.clip(int(round(float(tenure_raw))), 4, 30))
     except (TypeError, ValueError):
-        tenure_i = 10 if is_small else 15
+        tenure_i = default_tenure
     pres_raw = raw_adv.get("pressure_level")
     if pres_raw is None:
-        pres_raw = raw_adv.get("p", 0.0)
+        pres_raw = raw_adv.get("p", default_pres)
     try:
         pres_f = float(np.clip(float(pres_raw), -1.0, 1.0))
     except (TypeError, ValueError):
-        pres_f = 0.0
+        pres_f = default_pres
 
     out = {
         "strategy": strategy,
@@ -2414,11 +2419,19 @@ class _FakeAdvisor:
             top_res = diag.get("top_residual_targets", [])
         else:
             destroy_rate = float(data.get("dr", 0.5))
-            top_res = [
-                {"target": int(item[0]), "residual": float(item[1]), "attackers": int(item[2])}
-                for item in (data.get("def") or [])
-                if isinstance(item, (list, tuple)) and len(item) >= 3
-            ]
+            raw_def = data.get("def")
+            if raw_def:
+                top_res = [
+                    {"target": int(item[0]), "residual": float(item[1]), "attackers": int(item[2])}
+                    for item in raw_def
+                    if isinstance(item, (list, tuple)) and len(item) >= 3
+                ]
+            else:
+                top_res = [
+                    {"target": int(tid), "residual": 1.0, "attackers": 1}
+                    for tid in (data.get("d") or [])
+                    if isinstance(tid, (int, float))
+                ]
 
         # ★ v24: restart_focus = 动态算 underserved targets
         med_att = 0
@@ -2948,12 +2961,12 @@ def _reflect_loop(P, v, p1_init, budget, scene_name, client):
     p1_score = p1_obj.destroyed()
     p1_surv_mean = float(p1_obj.survival.mean())
 
-    # ── Step 1: Fast pure-y Frank-Wolfe concave relaxation for Dual Upper Bound & Dual Deficit ──
+    # ── Step 1: Ultra-fast pure-y Frank-Wolfe concave relaxation for Dual Upper Bound & Dual Deficit ──
     W_log = -np.log(np.maximum(1.0 - P, 1e-12))
     _, y_star_fast, _, _, ub_star = _frank_wolfe_relaxation(
-        P, v, init, max_iter=24 if is_small else 22, tol_gap=3e-4, track_X=False, W=W_log,
+        P, v, init, max_iter=16 if is_small else 14, tol_gap=4e-4, track_X=False, W=W_log,
     )
-    dual_diag = _dual_deficit_summary(init, P, v, W_log, y_star_fast, ub_star, top_k=5)
+    dual_diag = _dual_deficit_summary(init, P, v, W_log, y_star_fast, ub_star, top_k=4)
     fallback_focus = [item[0] for item in dual_diag["def"][:4]]
 
     # ── Step 2: Query Subtask-3 Knowledge Graph (exact signature or cosine similarity) ──
@@ -2986,7 +2999,7 @@ def _reflect_loop(P, v, p1_init, budget, scene_name, client):
     else:
         kb_gating = _default_gating(P, v, p1_obj.survival)
 
-    # ── Step 3: Launch real LLM reflection request IMMEDIATELY at t≈0.01s (micro-protocol) ──
+    # ── Step 3: Launch real LLM reflection request IMMEDIATELY at t≈5ms (12-token micro-protocol) ──
     _bg_llm_result = [None]
     _bg_llm_error = [None]
     _bg_llm_elapsed = [0.0]
@@ -2995,16 +3008,13 @@ def _reflect_loop(P, v, p1_init, budget, scene_name, client):
         t0 = time.perf_counter()
         try:
             req_payload = {
-                "sc": scene_name[:12],
-                "N": rows,
-                "M": cols,
                 "dr": dual_diag["dr"],
-                "gap": dual_diag["gap"],
-                "def": dual_diag["def"],
+                "g": dual_diag["gap"],
+                "d": [item[0] for item in dual_diag["def"][:4]],
             }
             if kb_compact is not None:
-                req_payload["kb"] = kb_compact
-            call_budget = max(3.5, min(9.0, budget - 0.4))
+                req_payload["kb"] = kb_compact["p"]
+            call_budget = max(2.2, min(3.5, budget - 0.25))
             try:
                 advice = client.complete(
                     "processor_reflection",
@@ -3012,9 +3022,10 @@ def _reflect_loop(P, v, p1_init, budget, scene_name, client):
                     req_payload,
                     _ADVICE_MICRO_SCHEMA,
                     budget=call_budget,
-                    max_output_tokens=64,
+                    max_output_tokens=24,
                     enable_thinking=False,
-                    temperature=0.1,
+                    temperature=0.0,
+                    use_json_schema=False,
                 )
             except TypeError:
                 advice = client.complete(
@@ -3033,92 +3044,94 @@ def _reflect_loop(P, v, p1_init, budget, scene_name, client):
     llm_thread = _th.Thread(target=_bg_llm_worker, daemon=True)
     llm_thread.start()
 
-    # ── Step 4: Phase-A async overlap — FW convex-optimum rounding + diversified multi-start ──
+    # ── Step 4: Phase-A zero-blocking overlap — FW convex-optimum rounding + opportunistic multi-start ──
     overlap_start = time.perf_counter()
     best, best_score = _fast_k_opt_polish(
         list(init), P, v,
-        deadline=min(deadline, time.perf_counter() + (0.03 if is_small else 0.10)),
-        max_rounds=8, do_3opt=True,
+        deadline=min(deadline, time.perf_counter() + (0.018 if is_small else 0.055)),
+        max_rounds=5, do_3opt=True,
     )
     candidates: list[tuple[list[int], float]] = _add_candidate([], best, best_score)
 
-    # Complementary convex-relaxation basin (orthogonal to greedy/Hungarian)
+    # Core orthogonal convex-relaxation basin (always run 1 deterministic rounding: ~5ms small / ~55ms large)
     fw_basin_won = False
     X_star, y_star, _, _, ub_tight = _frank_wolfe_relaxation(
-        P, v, best, max_iter=36 if is_small else 42, tol_gap=1.5e-4, track_X=True, W=W_log,
+        P, v, best, max_iter=20 if is_small else 20, tol_gap=2.5e-4, track_X=True, W=W_log,
     )
     if ub_tight < ub_star:
         ub_star = ub_tight
-    for ns in (0.0, 0.035) if is_small else (0.0, 0.035, 0.065):
-        if time.perf_counter() >= deadline - 0.30:
-            break
-        fw_cand = _dual_deficit_round(P, v, X_star, y_star, W_log, rng, noise=ns)
-        fw_cand, fw_sc = _fast_k_opt_polish(
-            fw_cand, P, v,
-            deadline=min(deadline, time.perf_counter() + (0.02 if is_small else 0.065)),
-            max_rounds=6, do_3opt=True,
-        )
-        candidates = _add_candidate(candidates, fw_cand, fw_sc)
-        if fw_sc > best_score + 1e-12:
-            best, best_score = fw_cand, fw_sc
-            fw_basin_won = True
+    fw_cand = _dual_deficit_round(P, v, X_star, y_star, W_log, rng, noise=0.0)
+    fw_cand, fw_sc = _fast_k_opt_polish(
+        fw_cand, P, v,
+        deadline=min(deadline, time.perf_counter() + (0.015 if is_small else 0.045)),
+        max_rounds=5, do_3opt=True,
+    )
+    candidates = _add_candidate(candidates, fw_cand, fw_sc)
+    if fw_sc > best_score + 1e-12:
+        best, best_score = fw_cand, fw_sc
+        fw_basin_won = True
 
-    # Diversified multi-start Tabu + k-opt hidden inside LLM RTT window:
-    # keep harvesting CPU ONLY while real LLM is in flight; yield immediately once LLM returns.
-    inits = _diversified_inits(P, v, n=4 if is_small else 5)
-    alns = _ALNSDestroyPool()
-    min_overlap_s = 0.04 if is_small else 0.28
-    max_overlap_s = 0.50 if is_small else 0.90
-    es_pre = 0.04 if is_small else 0.11
-
-    for idx_s, cand_init in enumerate(inits):
-        now = time.perf_counter()
-        elapsed_ov = now - overlap_start
-        if now >= deadline - 0.30 or elapsed_ov >= max_overlap_s:
-            break
-        if idx_s >= 1 and not llm_thread.is_alive() and elapsed_ov >= min_overlap_s:
-            break
-        c_pol, c_sc = _fast_k_opt_polish(
-            list(cand_init), P, v,
-            deadline=min(deadline, now + (0.025 if is_small else 0.065)),
-            max_rounds=4, do_3opt=False,
-        )
-        sub_dl = min(deadline - 0.25, time.perf_counter() + (0.045 if is_small else 0.13))
-        if sub_dl > time.perf_counter() + 0.01:
-            c_pol, c_sc, _ = _tabu_search(
-                c_pol, P, v, sub_dl,
-                theta=theta if kb_hit else None,
-                gating=kb_gating if kb_hit else None,
-                early_stop_s=es_pre,
-            )
-            c_pol, c_sc = _fast_k_opt_polish(
-                c_pol, P, v,
-                deadline=min(deadline, time.perf_counter() + (0.02 if is_small else 0.05)),
+    # Opportunistic extra FW roundings + multi-start + ALNS: run STRICTLY while real LLM is still in flight!
+    max_overlap_s = 0.35 if is_small else 0.65
+    if llm_thread.is_alive() and (time.perf_counter() - overlap_start) < max_overlap_s:
+        for ns in (0.035,) if is_small else (0.035, 0.065):
+            if not llm_thread.is_alive() or (time.perf_counter() - overlap_start) >= max_overlap_s:
+                break
+            fw_c2 = _dual_deficit_round(P, v, X_star, y_star, W_log, rng, noise=ns)
+            fw_c2, fw_s2 = _fast_k_opt_polish(
+                fw_c2, P, v,
+                deadline=min(deadline, time.perf_counter() + (0.012 if is_small else 0.035)),
                 max_rounds=4, do_3opt=True,
             )
-        candidates = _add_candidate(candidates, c_pol, c_sc)
-        if c_sc > best_score + 1e-12:
-            best, best_score = c_pol, c_sc
+            candidates = _add_candidate(candidates, fw_c2, fw_s2)
+            if fw_s2 > best_score + 1e-12:
+                best, best_score = fw_c2, fw_s2
+                fw_basin_won = True
 
-    # Keep CPU busy with fast ALNS + k-opt ONLY while real LLM is still in flight (zero wall-time cost!)
+    if llm_thread.is_alive() and (time.perf_counter() - overlap_start) < max_overlap_s:
+        inits = _diversified_inits(P, v, n=3 if is_small else 4)
+        for cand_init in inits:
+            now = time.perf_counter()
+            if not llm_thread.is_alive() or now >= deadline - 0.20 or (now - overlap_start) >= max_overlap_s:
+                break
+            c_pol, c_sc = _fast_k_opt_polish(
+                list(cand_init), P, v,
+                deadline=min(deadline, now + (0.012 if is_small else 0.030)),
+                max_rounds=3, do_3opt=False,
+            )
+            if llm_thread.is_alive():
+                sub_dl = min(deadline - 0.15, time.perf_counter() + (0.022 if is_small else 0.045))
+                if sub_dl > time.perf_counter() + 0.005:
+                    c_pol, c_sc, _ = _tabu_search(
+                        c_pol, P, v, sub_dl,
+                        theta=theta if kb_hit else None,
+                        gating=kb_gating if kb_hit else None,
+                        early_stop_s=0.018 if is_small else 0.035,
+                    )
+            candidates = _add_candidate(candidates, c_pol, c_sc)
+            if c_sc > best_score + 1e-12:
+                best, best_score = c_pol, c_sc
+
+    alns = _ALNSDestroyPool()
     alns_iter = 0
-    while llm_thread.is_alive() and (time.perf_counter() - overlap_start) < max_overlap_s and time.perf_counter() < deadline - 0.30:
+    while llm_thread.is_alive() and (time.perf_counter() - overlap_start) < max_overlap_s and time.perf_counter() < deadline - 0.20:
         op_name = alns.select(rng)
         victims = _ALNSDestroyPool.OPS[op_name](best, P, v, rng, frac=0.10)
         cand = _alns_greedy_recreate(best, P, v, victims, rng, top_n=4)
-        sub_dl = min(deadline - 0.25, time.perf_counter() + (0.04 if is_small else 0.10))
-        loc, loc_sc, _ = _tabu_search(cand, P, v, sub_dl, early_stop_s=0.04)
-        loc, loc_sc = _fast_k_opt_polish(
-            loc, P, v,
-            deadline=min(deadline, time.perf_counter() + (0.02 if is_small else 0.04)),
-            max_rounds=4, do_3opt=True,
-        )
+        sub_dl = min(deadline - 0.15, time.perf_counter() + (0.020 if is_small else 0.040))
+        loc, loc_sc, _ = _tabu_search(cand, P, v, sub_dl, early_stop_s=0.015 if is_small else 0.030)
+        if llm_thread.is_alive():
+            loc, loc_sc = _fast_k_opt_polish(
+                loc, P, v,
+                deadline=min(deadline, time.perf_counter() + (0.010 if is_small else 0.025)),
+                max_rounds=3, do_3opt=True,
+            )
         alns.update(op_name, loc_sc - best_score)
         candidates = _add_candidate(candidates, loc, loc_sc)
         if loc_sc > best_score + 1e-12:
             best, best_score = loc, loc_sc
         alns_iter += 1
-        if alns_iter >= (8 if is_small else 5):
+        if alns_iter >= (6 if is_small else 4):
             break
 
     cur_gap = max(0.0, (ub_star - best_score) / max(ub_star, 1.0))
@@ -3135,8 +3148,8 @@ def _reflect_loop(P, v, p1_init, budget, scene_name, client):
         "n_candidates": len(candidates),
     })
 
-    # ── Step 5: Join real LLM thread (never skip model; wait within scene budget) ──
-    rem_for_join = max(0.5, min(9.0, deadline - time.perf_counter() - (0.08 if is_small else 0.28)))
+    # ── Step 5: Join real LLM thread with tight tail-latency guard (never skip model) ──
+    rem_for_join = max(0.4, min(3.2, deadline - time.perf_counter() - (0.04 if is_small else 0.12)))
     llm_thread.join(timeout=rem_for_join)
 
     llm_ok = False
@@ -3193,13 +3206,13 @@ def _reflect_loop(P, v, p1_init, budget, scene_name, client):
     real_strat = str(real_advice.get("strategy", "guided_ruin"))
 
     try:
-        env_max_rounds = int(os.environ.get("PROCESSOR_MAX_REFLECTION_ROUNDS", "2"))
+        env_max_rounds = int(os.environ.get("PROCESSOR_MAX_REFLECTION_ROUNDS", "1"))
     except ValueError:
-        env_max_rounds = 2
+        env_max_rounds = 1
     env_max_rounds = max(1, min(3, env_max_rounds))
 
-    # Gap-aware adaptive round allocation: small or tight-gap (<0.45%) scenes finish in 1 crisp round
-    if is_small or cur_gap < 0.0045:
+    # v1.6-turbo Gap-aware round allocation: finish in 1 surgical post-LLM round unless hard gap (>1.8%)
+    if is_small or cur_gap < 0.018:
         n_ref_rounds = 1
     else:
         n_ref_rounds = env_max_rounds
@@ -3219,9 +3232,9 @@ def _reflect_loop(P, v, p1_init, budget, scene_name, client):
     except Exception:
         grad_top = None
 
-    # ── Step 7: Execute Gap-aware genuine LLM-guided reflection rounds ──
-    es_post = 0.035 if is_small else 0.065
-    step_tabu_s = 0.055 if is_small else 0.135
+    # ── Step 7: Execute surgical LLM-guided reflection round(s) (minimal post-LLM latency) ──
+    es_post = 0.012 if is_small else 0.032
+    step_tabu_s = 0.018 if is_small else 0.055
     pre_llm_best_score = best_score
 
     for r_idx in range(1, n_ref_rounds + 1):
@@ -3280,8 +3293,8 @@ def _reflect_loop(P, v, p1_init, budget, scene_name, client):
         )
         loc, loc_score = _fast_k_opt_polish(
             loc, P, v,
-            deadline=min(deadline, time.perf_counter() + (0.02 if is_small else 0.055)),
-            max_rounds=6, do_3opt=True,
+            deadline=min(deadline, time.perf_counter() + (0.008 if is_small else 0.030)),
+            max_rounds=5, do_3opt=True,
         )
         candidates = _add_candidate(candidates, loc, loc_score)
         if loc_score > best_score + 1e-12:
@@ -3389,7 +3402,7 @@ def process(scene, mode):
         rounds = None
     else:
         # rethink budget in seconds; >= 3s enables LLM reflection rounds.
-        budget = float(os.environ.get("PROCESSOR_RETHINK_BUDGET_S", "15"))
+        budget = float(os.environ.get("PROCESSOR_RETHINK_BUDGET_S", "10"))
         if _LAST_P1_CACHE.get("key") == scene_key and isinstance(_LAST_P1_CACHE.get("result"), list):
             p1_init = list(_LAST_P1_CACHE["result"])
         else:
