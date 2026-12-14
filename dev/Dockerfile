@@ -20,10 +20,11 @@ WORKDIR /app/program/solution
 # 数据挂载点
 ENV DATA_ROOT=/input
 
-# Score profile (v1.5): concave-relaxation dual-guided fast real-LLM reflection.
+# Score profile (v1.6-turbo): dual-relaxation 12-tok micro-reflection, JSON-schema immune, zero-blocking overlap.
 ENV LLM_ENABLE_THINKING=0
-ENV PROCESSOR_RETHINK_BUDGET_S=15
-ENV PROCESSOR_MAX_REFLECTION_ROUNDS=2
+ENV LLM_USE_JSON_SCHEMA=0
+ENV PROCESSOR_RETHINK_BUDGET_S=10
+ENV PROCESSOR_MAX_REFLECTION_ROUNDS=1
 ENV PROCESSOR_PAIR_SWAP_EVERY=0
 
 # 入口：run.sh 里调用选手代码，可传参覆盖

@@ -31,6 +31,7 @@ _CONN_LOCK = threading.Lock()
 _CONN_POOL: dict[tuple[str, str, int], tuple[http.client.HTTPConnection, float]] = {}
 _SSL_CONTEXT: ssl.SSLContext | None = None
 _CONN_MAX_IDLE_S = 25.0
+_GATEWAY_STRIP_OPTS: dict[tuple[str, str, int], set[str]] = {}
 
 
 def _set_tcp_nodelay(conn: http.client.HTTPConnection) -> None:
@@ -185,12 +186,47 @@ class ModelClient:
             timeout=timeout,
         )
 
+    def warmup_connection(self, timeout: float = 2.0) -> bool:
+        """Pre-establish a bare TCP/TLS socket into the Keep-Alive pool (no HTTP/LLM request)."""
+        parsed = urlsplit(self.endpoint)
+        scheme = parsed.scheme.lower()
+        host = parsed.hostname or ""
+        if not host or scheme not in ("http", "https"):
+            return False
+        port = parsed.port or (443 if scheme == "https" else 80)
+        pool_key = (scheme, host, port)
+        with _CONN_LOCK:
+            existing = _CONN_POOL.get(pool_key)
+            if existing is not None and monotonic() - existing[1] <= _CONN_MAX_IDLE_S:
+                return True
+        conn: http.client.HTTPConnection | None = None
+        try:
+            if scheme == "https":
+                conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=_get_ssl_context())
+            else:
+                conn = http.client.HTTPConnection(host, port, timeout=timeout)
+            conn.connect()
+            _set_tcp_nodelay(conn)
+            with _CONN_LOCK:
+                old = _CONN_POOL.get(pool_key)
+                if old is not None and monotonic() - old[1] <= _CONN_MAX_IDLE_S:
+                    _close_conn(conn)
+                    return True
+                if old is not None:
+                    _close_conn(old[0])
+                _CONN_POOL[pool_key] = (conn, monotonic())
+            return True
+        except Exception:
+            _close_conn(conn)
+            return False
+
     def complete(
         self, stage: str, instructions: str, data: dict, schema: dict,
         *, budget: float | None = None,
         max_output_tokens: int | None = None,
         enable_thinking: bool | None = None,
         temperature: float | None = None,
+        use_json_schema: bool | None = None,
     ) -> dict:
         """Send one request and decode the assistant's JSON object."""
         global LAST_FINISH_REASON, LAST_RAW_CONTENT
@@ -227,13 +263,19 @@ class ModelClient:
             elif stage == "processor_reflection":
                 payload["enable_thinking"] = False
 
-        if self.use_json_schema:
+        # v1.6: grammar-constrained json_schema decoding adds 3-5x latency on Qwen gateways
+        # (~1.5-1.8s vs ~0.31s). Default it OFF for processor_reflection unless explicitly requested.
+        effective_json_schema = (
+            bool(use_json_schema)
+            if use_json_schema is not None
+            else (False if stage == "processor_reflection" else self.use_json_schema)
+        )
+        if effective_json_schema:
             payload["response_format"] = {
                 "type": "json_schema",
                 "json_schema": {"name": stage, "strict": True, "schema": schema},
             }
 
-        body_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
@@ -251,6 +293,12 @@ class ModelClient:
         port = parsed.port or (443 if scheme == "https" else 80)
         path = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
         pool_key = (scheme, host, port)
+
+        stripped_before = _GATEWAY_STRIP_OPTS.get(pool_key)
+        if stripped_before:
+            for opt_k in stripped_before:
+                payload.pop(opt_k, None)
+        body_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
         raw = bytearray()
         with _CONN_LOCK:
@@ -292,6 +340,20 @@ class ModelClient:
                     if not (200 <= status < 300):
                         retry_hdr = response.getheader("Retry-After")
                         _close_conn(conn)
+                        # If a gateway rejects optional vendor fields with HTTP 400, strip them once and remember.
+                        if (
+                            status == 400
+                            and attempt == 0
+                            and stage == "processor_reflection"
+                            and any(k in payload for k in ("enable_thinking", "response_format"))
+                        ):
+                            strip_set = _GATEWAY_STRIP_OPTS.setdefault(pool_key, set())
+                            for opt_k in ("enable_thinking", "response_format"):
+                                if opt_k in payload:
+                                    payload.pop(opt_k, None)
+                                    strip_set.add(opt_k)
+                            body_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                            continue
                         delay = retry_delay(retry_hdr) if status in (429, 502, 503, 504) else None
                         raise ModelError(f"Model gateway returned HTTP {status}.", retry_after=delay)
 

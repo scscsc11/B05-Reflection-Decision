@@ -174,6 +174,85 @@ class TestEndToEnd(unittest.TestCase):
         self.assertEqual(norm["tenure"], 12)
         self.assertAlmostEqual(norm["pressure_level"], -0.4)
 
+    def test_v16_compact_two_field_protocol_defaults(self):
+        try:
+            from src import processor
+        except ImportError:
+            self.skipTest("numpy not installed in bare stdlib environment")
+        norm = processor._normalize_llm_advice({"s": "k", "f": [2, 5]}, [0], False)
+        self.assertEqual(norm["strategy"], "keep_current")
+        self.assertEqual(norm["focus_targets"], [2, 5])
+        self.assertLess(norm["pressure_level"], 0.0)
+        self.assertLessEqual(norm["ruin_fraction"], 0.10)
+
+    def test_v16_json_schema_and_thinking_immunity(self):
+        import json as _json
+        import os as _os
+        from unittest.mock import patch
+        from src import llm_client as lc
+
+        captured = {}
+
+        class _DummyResp:
+            status = 200
+            will_close = True
+            _sent = False
+
+            def getheader(self, _name):
+                return "close"
+
+            def read(self, _n=16384):
+                if self._sent:
+                    return b""
+                self._sent = True
+                return _json.dumps({
+                    "choices": [{"finish_reason": "stop", "message": {"content": '{"s":"g","f":[1,2]}'}}],
+                    "usage": {"prompt_tokens": 80, "completion_tokens": 11, "total_tokens": 91},
+                }).encode("utf-8")
+
+        class _DummyConn:
+            sock = None
+            timeout = 5.0
+
+            def __init__(self, *_a, **_kw):
+                pass
+
+            def connect(self):
+                pass
+
+            def request(self, _method, _path, body=b"", headers=None):
+                captured["payload"] = _json.loads(body.decode("utf-8"))
+
+            def getresponse(self):
+                return _DummyResp()
+
+            def close(self):
+                pass
+
+        env = {
+            "LLM_BASE_URL": "http://127.0.0.1:9999/v1",
+            "LLM_MODEL": "qwen3.8-27b",
+            "LLM_API_KEY": "test-key",
+            "LLM_USE_JSON_SCHEMA": "1",
+            "LLM_ENABLE_THINKING": "1",
+        }
+        with patch.dict(_os.environ, env), patch.object(lc.http.client, "HTTPConnection", _DummyConn):
+            client = lc.ModelClient.from_env()
+            res = client.complete(
+                "processor_reflection",
+                "test",
+                {"dr": 0.9},
+                {"s": "g|k", "f": [0]},
+                budget=5.0,
+                max_output_tokens=24,
+                enable_thinking=False,
+                use_json_schema=False,
+            )
+        self.assertEqual(res, {"s": "g", "f": [1, 2]})
+        self.assertNotIn("response_format", captured["payload"])
+        self.assertIs(captured["payload"]["enable_thinking"], False)
+        self.assertEqual(captured["payload"]["max_tokens"], 24)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -47,6 +47,26 @@ def fixture_result(scene: scene_io.Scene, _mode: str) -> list[int]:
     return [1] * scene.rows
 
 
+def _maybe_warmup_llm_socket() -> None:
+    """Best-effort bare TCP/TLS socket pre-connect during scene loading (zero LLM calls)."""
+    if os.environ.get("PROCESSOR_FAKE_LLM") == "1":
+        return
+    if not (
+        os.environ.get("LLM_BASE_URL", "").strip()
+        and os.environ.get("LLM_API_KEY", "").strip()
+        and os.environ.get("LLM_MODEL", "").strip()
+    ):
+        return
+    import threading
+    try:
+        mod_name = f"{__package__}.llm_client" if __package__ else "llm_client"
+        lc_mod = import_module(mod_name)
+        client = lc_mod.ModelClient.from_env()
+        threading.Thread(target=client.warmup_connection, kwargs={"timeout": 2.0}, daemon=True).start()
+    except Exception:
+        pass
+
+
 def run_batch(data_root: Path, out_dir: Path, processor: Processor | None) -> None:
     """Process each scene and publish its two results immediately.
 
@@ -54,6 +74,8 @@ def run_batch(data_root: Path, out_dir: Path, processor: Processor | None) -> No
     waiting for the whole batch would hurt the time score.
     """
     started = perf_counter()
+    if processor is not None:
+        _maybe_warmup_llm_socket()
     scenes = scene_io.load_scenes(data_root)
     logger.info("Validated %d scene files in %s (%.3fs).", len(scenes), data_root, perf_counter() - started)
     if processor is None:
